@@ -26,6 +26,7 @@
 #include "AppenderDB.h"
 #include "AuthSocketMgr.h"
 #include "Banner.h"
+#include "BnetSocketMgr.h"
 #include "Config.h"
 #include "DBUpdater.h"
 #include "DatabaseEnv.h"
@@ -181,6 +182,30 @@ int main(int argc, char** argv)
     }
 
     std::shared_ptr<void> sAuthSocketMgrHandle(nullptr, [](void*) { sAuthSocketMgr.StopNetwork(); });
+
+    // Optional integrated Battle.net (Aurora 2010 / RealID) listener on the same IoContext
+    std::shared_ptr<void> sBnetSocketMgrHandle;
+    if (sConfigMgr->GetOption<bool>("BattleNet.Enable", false))
+    {
+        int32 bnetPort = sConfigMgr->GetOption<int32>("BattleNet.Port", 1119);
+        if (bnetPort < 1 || bnetPort > 0xFFFF)
+        {
+            LOG_ERROR("server.authserver", "Specified BattleNet.Port ({}) out of allowed range (1-65535)", bnetPort);
+            return 1;
+        }
+
+        std::string bnetBindIp = sConfigMgr->GetOption<std::string>("BattleNet.BindIP", "");
+        if (bnetBindIp.empty())
+            bnetBindIp = bindIp;
+
+        if (!sBnetSocketMgr.StartNetwork(*ioContext, bnetBindIp, static_cast<uint16>(bnetPort)))
+        {
+            LOG_ERROR("server.authserver", "Failed to initialize Battle.net Aurora network");
+            return 1;
+        }
+
+        sBnetSocketMgrHandle = std::shared_ptr<void>(nullptr, [](void*) { sBnetSocketMgr.StopNetwork(); });
+    }
 
     // Set signal handlers
     boost::asio::signal_set signals(*ioContext, SIGINT, SIGTERM);

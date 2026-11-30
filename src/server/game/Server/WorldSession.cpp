@@ -24,6 +24,7 @@
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
 #include "BanMgr.h"
+#include "BnetPresenceMgr.h"
 #include "CharacterPackets.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
@@ -833,6 +834,7 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
             //! Broadcast a logout message to the player's friends
             sSocialMgr->SendFriendStatus(_player, FRIEND_OFFLINE, _player->GetGUID(), true);
             sSocialMgr->RemovePlayerSocial(_player->GetGUID());
+            sBnetPresenceMgr->OnPlayerLogout(_player);
 
             //! Call script hook before deletion
             sScriptMgr->OnPlayerLogout(_player);

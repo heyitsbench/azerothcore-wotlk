@@ -17,6 +17,7 @@
 
 #include "AchievementMgr.h"
 #include "BattlefieldMgr.h"
+#include "BnetPresenceMgr.h"
 #include "CellImpl.h"
 #include "Channel.h"
 #include "ChannelMgr.h"
@@ -1320,6 +1321,7 @@ void Player::UpdateZone(uint32 newZone, uint32 newArea, bool force)
 
     GetMap()->SendZoneDynamicInfo(newZone, this);
 
+    sBnetPresenceMgr->OnPlayerZoneChanged(this, newZone);
     sScriptMgr->OnPlayerUpdateZone(this, newZone, newArea);
 
     // in PvP, any not controlled zone (except zone->team == 6, default case)

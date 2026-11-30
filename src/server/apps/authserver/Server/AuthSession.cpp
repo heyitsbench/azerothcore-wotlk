@@ -342,6 +342,21 @@ void AuthSession::LogonChallengeCallback(PreparedQueryResult result)
     std::string ipAddress = GetRemoteIpAddress().to_string();
     uint16 port = GetRemotePort();
 
+    // Reject classic Grunt login for WoW accounts linked to a Battle.net account when Battle.net is enabled.
+    if (sConfigMgr->GetOption<bool>("BattleNet.Enable", false))
+    {
+        LoginDatabasePreparedStatement* linkStmt = LoginDatabase.GetPreparedStatement(LOGIN_SEL_BNET_ACCOUNT_LINK_BY_WOW_ID);
+        linkStmt->SetData(0, _accountInfo.Id);
+        if (LoginDatabase.Query(linkStmt))
+        {
+            pkt << uint8(WOW_FAIL_USE_BATTLENET);
+            SendPacket(pkt);
+            LOG_DEBUG("server.authserver", "'{}:{}' [AuthChallenge] Account '{}' (id={}) is linked to Battle.net; rejecting Grunt login.",
+                ipAddress, port, _accountInfo.Login, _accountInfo.Id);
+            return;
+        }
+    }
+
     // If the IP is 'locked', check that the player comes indeed from the correct IP address
     if (_accountInfo.IsLockedToIP)
     {
@@ -675,6 +690,19 @@ void AuthSession::ReconnectChallengeCallback(PreparedQueryResult result)
     Field* fields = result->Fetch();
 
     _accountInfo.LoadResult(fields);
+
+    if (sConfigMgr->GetOption<bool>("BattleNet.Enable", false))
+    {
+        LoginDatabasePreparedStatement* linkStmt = LoginDatabase.GetPreparedStatement(LOGIN_SEL_BNET_ACCOUNT_LINK_BY_WOW_ID);
+        linkStmt->SetData(0, _accountInfo.Id);
+        if (LoginDatabase.Query(linkStmt))
+        {
+            pkt << uint8(WOW_FAIL_USE_BATTLENET);
+            SendPacket(pkt);
+            return;
+        }
+    }
+
     _sessionKey = fields[12].Get<Binary, SESSION_KEY_LENGTH>();
     Acore::Crypto::GetRandomBytes(_reconnectProof);
     _status = STATUS_RECONNECT_PROOF;

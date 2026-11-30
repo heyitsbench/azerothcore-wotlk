@@ -709,6 +709,17 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_ACCOUNT_FLAG_REMOVE                    = 944,
     RBAC_PERM_COMMAND_ACCOUNT_INFO                           = 945,
     RBAC_PERM_COMMAND_INSTANCE_BIND                          = 946,
+    RBAC_PERM_COMMAND_BNETACCOUNT_CREATE                     = 947,
+    RBAC_PERM_COMMAND_BNETACCOUNT_DELETE                     = 948,
+    RBAC_PERM_COMMAND_BNETACCOUNT_INFO                       = 949,
+    RBAC_PERM_COMMAND_BNETACCOUNT_LINK                       = 950,
+    RBAC_PERM_COMMAND_BNETACCOUNT_UNLINK                     = 951,
+    RBAC_PERM_COMMAND_BNETACCOUNT_SET_PASSWORD               = 952,
+    RBAC_PERM_COMMAND_BNETACCOUNT_SET_NAME                   = 953,
+    RBAC_PERM_COMMAND_BNETACCOUNT_SET_LOCK                   = 954,
+    RBAC_PERM_COMMAND_BNETACCOUNT_FLAG_LIST                  = 955,
+    RBAC_PERM_COMMAND_BNETACCOUNT_FLAG_ADD                   = 956,
+    RBAC_PERM_COMMAND_BNETACCOUNT_FLAG_REMOVE                = 957,
     // custom permissions 1000+
     RBAC_PERM_MAX
 };

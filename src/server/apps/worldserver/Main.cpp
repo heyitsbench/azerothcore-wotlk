@@ -25,6 +25,7 @@
 #include "Banner.h"
 #include "BattlegroundMgr.h"
 #include "BigNumber.h"
+#include "BnetPresenceMgr.h"
 #include "CliRunnable.h"
 #include "Common.h"
 #include "Config.h"
@@ -379,6 +380,9 @@ int main(int argc, char** argv)
         if (!sToCloud9Sidecar->ClusterModeEnabled())
             ClearOnlineAccounts();
     });
+
+    sBnetPresenceMgr->Start();
+    std::shared_ptr<void> bnetPresenceHandle(nullptr, [](void*) { sBnetPresenceMgr->Stop(); });
 
     // Set server online (allow connecting now)
     LoginDatabase.DirectExecute("UPDATE realmlist SET flag = flag & ~{}, population = 0 WHERE id = '{}'", REALM_FLAG_VERSION_MISMATCH, realm.Id.Realm);

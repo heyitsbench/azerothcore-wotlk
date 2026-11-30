@@ -167,6 +167,38 @@ void LoginDatabaseConnection::DoPrepareStatements()
     PrepareStatement(LOGIN_INS_RBAC_ACCOUNT_PERMISSION, "INSERT INTO rbac_account_permissions (accountId, permissionId, granted, realmId) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE granted = VALUES(granted)", CONNECTION_ASYNC);
     PrepareStatement(LOGIN_DEL_RBAC_ACCOUNT_PERMISSION, "DELETE FROM rbac_account_permissions WHERE accountId = ? AND permissionId = ? AND (realmId = ? OR realmId = -1)", CONNECTION_ASYNC);
     PrepareStatement(LOGIN_SEL_RBAC_DEFAULT_PERMISSIONS, "SELECT secId, permissionId FROM rbac_default_permissions WHERE (realmId = ? OR realmId = -1) ORDER BY secId ASC", CONNECTION_SYNCH);
+
+    // Battle.net (Aurora 2010)
+    PrepareStatement(LOGIN_SEL_BNET_ACCOUNT_BY_EMAIL, "SELECT id, email, salt, verifier, full_name, locked, Flags FROM battlenet_accounts WHERE email = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_ACCOUNT_BY_ID, "SELECT id, email, full_name FROM battlenet_accounts WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_ACCOUNT_INFO, "SELECT id, email, full_name, last_ip, IFNULL(DATE_FORMAT(last_login, '%Y-%m-%d %H:%i:%s'), 'Never'), online, locked, Flags, DATE_FORMAT(joindate, '%Y-%m-%d %H:%i:%s') FROM battlenet_accounts WHERE email = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_ACCOUNT, "INSERT INTO battlenet_accounts (email, salt, verifier, full_name) VALUES (?, ?, ?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_ACCOUNT, "DELETE FROM battlenet_accounts WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_PASSWORD, "UPDATE battlenet_accounts SET salt = ?, verifier = ? WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_FULLNAME, "UPDATE battlenet_accounts SET full_name = ? WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_FLAGS, "UPDATE battlenet_accounts SET Flags = ? WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_LOCK, "UPDATE battlenet_accounts SET locked = ? WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_ACCOUNT_GAME_LINKS, "SELECT bal.wow_account_id, bal.game_account_name, a.username, a.expansion, a.Flags, a.locked FROM battlenet_account_links bal INNER JOIN account a ON a.id = bal.wow_account_id WHERE bal.bnet_account_id = ? ORDER BY bal.wow_account_id ASC", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_ACCOUNT_LINK_BY_WOW_ID, "SELECT bal.bnet_account_id, bal.game_account_name, ba.email FROM battlenet_account_links bal INNER JOIN battlenet_accounts ba ON ba.id = bal.bnet_account_id WHERE bal.wow_account_id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_ACCOUNT_LINK, "INSERT INTO battlenet_account_links (bnet_account_id, wow_account_id, game_account_name) VALUES (?, ?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_ACCOUNT_LINK, "DELETE FROM battlenet_account_links WHERE wow_account_id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_LOGIN, "UPDATE battlenet_accounts SET last_ip = ?, last_login = NOW(), online = 1 WHERE id = ?", CONNECTION_ASYNC);
+    PrepareStatement(LOGIN_UPD_BNET_ACCOUNT_ONLINE, "UPDATE battlenet_accounts SET online = ? WHERE id = ?", CONNECTION_ASYNC);
+    PrepareStatement(LOGIN_UPD_BNET_WORLD_SESSION_KEY, "UPDATE account SET session_key = ?, last_ip = ?, os = ?, last_login = NOW(), failed_logins = 0 WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_FRIENDS, "SELECT f.friend_account_id, f.is_realid, f.note, ba.email, ba.full_name, IFNULL(UNIX_TIMESTAMP(ba.last_login), 0) FROM battlenet_friends f INNER JOIN battlenet_accounts ba ON ba.id = f.friend_account_id WHERE f.account_id = ? ORDER BY f.friend_account_id ASC", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_FRIEND, "INSERT IGNORE INTO battlenet_friends (account_id, friend_account_id, is_realid, note) VALUES (?, ?, ?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_FRIEND, "DELETE FROM battlenet_friends WHERE (account_id = ? AND friend_account_id = ?) OR (account_id = ? AND friend_account_id = ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_UPD_BNET_FRIEND_NOTE, "UPDATE battlenet_friends SET note = ? WHERE account_id = ? AND friend_account_id = ?", CONNECTION_ASYNC);
+    PrepareStatement(LOGIN_SEL_BNET_INVITES, "SELECT i.id, i.inviter_account_id, i.target_account_id, i.message, ba.email, ba.full_name, UNIX_TIMESTAMP(i.created_at) FROM battlenet_friend_invites i INNER JOIN battlenet_accounts ba ON ba.id = i.inviter_account_id WHERE i.target_account_id = ? ORDER BY i.id ASC", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_INVITE_BY_ID, "SELECT id, inviter_account_id, target_account_id, message FROM battlenet_friend_invites WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_INVITE, "INSERT IGNORE INTO battlenet_friend_invites (inviter_account_id, target_account_id, message) VALUES (?, ?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_INVITE, "DELETE FROM battlenet_friend_invites WHERE id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_INVITES_BETWEEN, "DELETE FROM battlenet_friend_invites WHERE (inviter_account_id = ? AND target_account_id = ?) OR (inviter_account_id = ? AND target_account_id = ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_BLOCKS, "SELECT b.blocked_account_id, ba.email, ba.full_name FROM battlenet_blocks b INNER JOIN battlenet_accounts ba ON ba.id = b.blocked_account_id WHERE b.account_id = ? ORDER BY b.blocked_account_id ASC", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_SEL_BNET_IS_BLOCKED, "SELECT 1 FROM battlenet_blocks WHERE account_id = ? AND blocked_account_id = ? LIMIT 1", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_BLOCK, "INSERT IGNORE INTO battlenet_blocks (account_id, blocked_account_id) VALUES (?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_DEL_BNET_BLOCK, "DELETE FROM battlenet_blocks WHERE account_id = ? AND blocked_account_id = ?", CONNECTION_SYNCH);
+    PrepareStatement(LOGIN_INS_BNET_REPORT, "INSERT INTO battlenet_reports (reporter_account_id, target_account_id, reason, note) VALUES (?, ?, ?, ?)", CONNECTION_ASYNC);
 }
 
 LoginDatabaseConnection::LoginDatabaseConnection(MySQLConnectionInfo& connInfo) : MySQLConnection(connInfo)

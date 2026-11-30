@@ -17,6 +17,7 @@
 
 #include "Guild.h"
 #include "Bag.h"
+#include "BnetPresenceMgr.h"
 #include "CalendarMgr.h"
 #include "CharacterCache.h"
 #include "Chat.h"
@@ -2339,6 +2340,8 @@ bool Guild::AddMember(ObjectGuid guid, uint8 rankId)
     _BroadcastEvent(GE_JOINED, guid, name);
 
     // Call scripts if member was succesfully added (and stored to database)
+    if (player)
+        sBnetPresenceMgr->OnPlayerGuildChanged(player, m_name);
     sScriptMgr->OnGuildAddMember(this, player, rankId);
 
     return true;
@@ -2394,6 +2397,7 @@ void Guild::DeleteMember(ObjectGuid guid, bool isDisbanding, bool isKicked, bool
     {
         player->SetInGuild(0);
         player->SetRank(0);
+        sBnetPresenceMgr->OnPlayerGuildChanged(player, "");
     }
     else
     {

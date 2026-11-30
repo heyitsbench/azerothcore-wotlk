@@ -107,6 +107,38 @@ WorldServerPort = 8085
 BindIP = "0.0.0.0"
 
 #
+#    BattleNet.WorldLinkEnable
+#        Description: Connect to authserver's Battle.net world link to push live in-world
+#                     character presence (name, realm, zone, level, guild, faction) for RealID.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+BattleNet.WorldLinkEnable = 1
+
+#
+#    BattleNet.WorldLinkHost
+#        Description: Hostname or IP address of authserver's Battle.net world link listener.
+#        Default:     "127.0.0.1"
+
+BattleNet.WorldLinkHost = "127.0.0.1"
+
+#
+#    BattleNet.WorldLinkPort
+#        Description: TCP port of authserver's Battle.net world link listener.
+#                     Must match BattleNet.WorldLinkPort in authserver.conf.
+#        Range:       1 - 65535
+#        Default:     1120
+
+BattleNet.WorldLinkPort = 1120
+
+#
+#    BattleNet.WorldLinkSecret
+#        Description: Optional shared secret matching BattleNet.WorldLinkSecret in authserver.conf.
+#        Default:     ""
+
+BattleNet.WorldLinkSecret = ""
+
+#
 #    LoginDatabaseInfo
 #    WorldDatabaseInfo
 #    CharacterDatabaseInfo

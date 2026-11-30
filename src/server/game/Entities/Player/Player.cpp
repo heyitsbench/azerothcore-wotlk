@@ -29,6 +29,7 @@
 #include "Battleground.h"
 #include "BattlegroundAV.h"
 #include "BattlegroundMgr.h"
+#include "BnetPresenceMgr.h"
 #include "CellImpl.h"
 #include "Channel.h"
 #include "CharacterCache.h"
@@ -2584,6 +2585,7 @@ void Player::GiveLevel(uint8 level)
 
     SendQuestGiverStatusMultiple();
 
+    sBnetPresenceMgr->OnPlayerLevelChanged(this);
     sScriptMgr->OnPlayerLevelChanged(this, oldLevel);
 }
 

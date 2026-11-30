@@ -8,6 +8,7 @@
 #
 #    EXAMPLE CONFIG
 #    AUTH SERVER SETTINGS
+#    BATTLE.NET (AURORA 2010) SETTINGS
 #    MYSQL SETTINGS
 #    CRYPTOGRAPHY
 #    UPDATE SETTINGS
@@ -212,6 +213,109 @@ IPLocationFile = ""
 #
 
 AllowLoggingIPAddressesInDatabase = 1
+
+#
+###################################################################################################
+
+###################################################################################################
+# BATTLE.NET (AURORA 2010) SETTINGS
+#
+#    BattleNet.Enable
+#        Description: Enable the integrated 2010 Battle.net (Aurora / RealID) listener inside
+#                     authserver. When disabled, no Battle.net socket is opened and authserver
+#                     behaves identically to classic Grunt-only mode.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+BattleNet.Enable = 0
+
+#
+#    BattleNet.Port
+#        Description: TCP port for 2010 Battle.net Aurora clients.
+#                     Out-of-range values fail authserver startup.
+#        Range:       1 - 65535
+#        Default:     1119
+
+BattleNet.Port = 1119
+
+#
+#    BattleNet.BindIP
+#        Description: IP address for the Battle.net Aurora listener.
+#                     When left empty, authserver reuses BindIP.
+#        Default:     "" - (Reuse BindIP)
+
+BattleNet.BindIP = ""
+
+#
+#    BattleNet.EnableRC4
+#        Description: Enable Aurora RC4 stream encryption (Conn::EEnc) after SRP-6a verification.
+#                     Disabling this sends post-auth Aurora traffic in plaintext.
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled)
+
+BattleNet.EnableRC4 = 1
+
+#
+#    BattleNet.UseAuthModule
+#        Description: Require the 2010 Password.dll SRP-6a authentication module handshake.
+#                     Disabling this bypasses password verification (development/testing only).
+#        Default:     1 - (Enabled)
+#                     0 - (Disabled - bypasses password authentication)
+
+BattleNet.UseAuthModule = 1
+
+#
+#    BattleNet.PingTimeout
+#        Description: Keepalive ping timeout advertised to Battle.net clients in milliseconds.
+#                     Out-of-range values are rejected and fall back to the default.
+#        Range:       5000 - 300000
+#        Default:     30000
+
+BattleNet.PingTimeout = 30000
+
+#
+#    BattleNet.SchnorrPrivateKey
+#        Description: Optional 1024-bit Schnorr private key x (256 hex characters, 128 bytes
+#                     little-endian, in range [1, q - 1] where q = (p - 1) / 2) used to sign
+#                     Auth::Prf server proofs (opcodes 0x00 / 0x03) matching Blizzard's 2010
+#                     Password.dll Schnorr verification protocol.
+#        Important:   The official Blizzard Schnorr private key matching the public key hardcoded
+#                     in 2010 Password.dll (0x3896d1e0) is currently unobtainable because
+#                     recovering it requires solving a 1024-bit prime-field discrete logarithm.
+#                     When left blank (or if an invalid value is supplied, which falls back to
+#                     the default), authserver uses its built-in emulator keypair matching
+#                     Battle.net-prearxan.dll's default public key. If you set a custom key,
+#                     enable debug logging on server.battlenet to print the corresponding public
+#                     key for the client's Config.wtf (SET bnetSchnorrPubKey "<256-hex>").
+#        Default:     "" - (Use built-in emulator Schnorr keypair)
+
+BattleNet.SchnorrPrivateKey = ""
+
+#
+#    BattleNet.WorldLinkBindIP
+#        Description: Local IP address for the internal worldserver-to-authserver Battle.net realm
+#                     link used to push live in-world character presence (login, logout, zone,
+#                     level, guild, faction) without database polling.
+#        Default:     "127.0.0.1"
+
+BattleNet.WorldLinkBindIP = "127.0.0.1"
+
+#
+#    BattleNet.WorldLinkPort
+#        Description: TCP port for the internal Battle.net realm link (0 disables).
+#                     Must match BattleNet.WorldLinkPort in worldserver.conf.
+#        Range:       0 - 65535
+#        Default:     1120
+
+BattleNet.WorldLinkPort = 1120
+
+#
+#    BattleNet.WorldLinkSecret
+#        Description: Optional shared secret required from connecting worldservers.
+#                     Leave empty when bound to loopback (127.0.0.1).
+#        Default:     ""
+
+BattleNet.WorldLinkSecret = ""
 
 #
 ###################################################################################################
@@ -430,6 +534,7 @@ Appender.Auth=2,5,0,Auth.log,w
 #
 
 Logger.root=4,Console Auth
+Logger.server.battlenet=4,Console Auth
 
 #
 ###################################################################################################
