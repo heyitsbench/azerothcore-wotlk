@@ -28,6 +28,21 @@
 #include <ctime>
 #include <functional>
 
+namespace
+{
+    std::string ClampUtf8Bytes(std::string const& input, std::size_t maxBytes)
+    {
+        if (input.size() <= maxBytes)
+            return input;
+
+        std::size_t end = maxBytes;
+        while (end > 0 && (static_cast<uint8>(input[end]) & 0xC0) == 0x80)
+            --end;
+
+        return input.substr(0, end);
+    }
+}
+
 BnetSession::BnetSession(IoContextTcpSocket&& socket) : Socket(std::move(socket))
 {
 }
@@ -81,7 +96,7 @@ void BnetSession::QueueLiveToonPresence(BattleNet::BnetLiveToonPresence const& p
 
 void BnetSession::OnClose()
 {
-    if (_authenticated && _account.Id != 0)
+    if (_authenticated && _account.Id != 0 && !_replaced.load())
     {
         if (!_loggedOutGracefully)
             sBnetSocketMgr.CacheReconnectSession(_account.Id, GetRemoteIpAddress().to_string(),
@@ -214,6 +229,7 @@ int BnetSession::DispatchFrame(BattleNet::BitReader& r, BattleNet::FrameHeader c
         case BattleNet::CH_PRES: return HandlePres(r, hdr.Command);
         case BattleNet::CH_CHAT: return HandleChat(r, hdr.Command);
         case BattleNet::CH_SUPP: return HandleSupp(r, hdr.Command);
+        case BattleNet::CH_CACH: return HandleCach(r, hdr.Command);
         default: return -1;
     }
 }
@@ -226,6 +242,9 @@ int BnetSession::HandleConn(BattleNet::BitReader& r, uint8 cmd)
             SendAuroraPacket(BattleNet::BuildS2C_ConnNul());
             return 1;
         case BattleNet::CONN_EENC:
+            if (_authStage != STAGE_WAIT_EENC && _authStage != STAGE_WAIT_RECN_EENC)
+                return -1;
+
             _decryptRC4.InitAurora(BattleNet::kAuroraC2SSeed, _sessionKey);
             _encryptRC4.InitAurora(BattleNet::kAuroraS2CSeed, _sessionKey);
             _pendingDecryptEnable = true;
@@ -1120,10 +1139,8 @@ int BnetSession::HandleFrnd(BattleNet::BitReader& r, uint8 cmd)
             bool found = false;
             if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_MAIL)
                 found = LoadAccountByEmail(target.AccountMail, targetAcc);
-            else if (target.TargetTag == BattleNet::PlayerTarget::TAG_PRESENCE_ID)
-                found = LoadAccountById(target.PresenceId, targetAcc);
-            else if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_ID)
-                found = LoadAccountById(target.AccountId, targetAcc);
+            else if (uint32 targetId = ResolveTargetAccountId(target); targetId != 0)
+                found = LoadAccountById(targetId, targetAcc);
 
             if (!found)
             {
@@ -1163,7 +1180,7 @@ int BnetSession::HandleFrnd(BattleNet::BitReader& r, uint8 cmd)
             LoginDatabasePreparedStatement* stmt = LoginDatabase.GetPreparedStatement(LOGIN_INS_BNET_INVITE);
             stmt->SetData(0, _account.Id);
             stmt->SetData(1, targetAcc.Id);
-            stmt->SetData(2, hasNote ? note : "");
+            stmt->SetData(2, hasNote ? ClampUtf8Bytes(note, 255) : "");
             LoginDatabase.DirectExecute(stmt);
 
             SendAuroraPacket(BattleNet::BuildS2C_FrndFrRe(token, BattleNet::BNET_FRIEND_RESULT_OK));
@@ -1214,7 +1231,7 @@ int BnetSession::HandleFrnd(BattleNet::BitReader& r, uint8 cmd)
 
             if (!decline)
             {
-                std::string const accepterNote = hasNote ? note : std::string();
+                std::string const accepterNote = hasNote ? ClampUtf8Bytes(note, 255) : std::string();
 
                 LoginDatabasePreparedStatement* ins1 = LoginDatabase.GetPreparedStatement(LOGIN_INS_BNET_FRIEND);
                 ins1->SetData(0, inviterId);
@@ -1321,7 +1338,7 @@ int BnetSession::HandleFrnd(BattleNet::BitReader& r, uint8 cmd)
             if (!isChar)
             {
                 LoginDatabasePreparedStatement* updStmt = LoginDatabase.GetPreparedStatement(LOGIN_UPD_BNET_FRIEND_NOTE);
-                updStmt->SetData(0, note);
+                updStmt->SetData(0, ClampUtf8Bytes(note, 255));
                 updStmt->SetData(1, _account.Id);
                 updStmt->SetData(2, accountId);
                 LoginDatabase.Execute(updStmt);
@@ -1464,6 +1481,44 @@ int BnetSession::HandleFrnd(BattleNet::BitReader& r, uint8 cmd)
             SendAuroraPacket(BattleNet::BuildS2C_FrndFrFr(token, BattleNet::BNET_FRIEND_RESULT_OK, result));
             return 1;
         }
+        case BattleNet::FRND_SNRQ:
+        {
+            uint32 token = 0;
+            if (!BattleNet::DecodeC2S_FrndSnTokenOnly(r, token))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_FrndSnFr(token, 4 /* GLOBAL_NOT_IMPLEMENTED */));
+            return 1;
+        }
+        case BattleNet::FRND_SNCN:
+        {
+            uint32 token = 0;
+            std::string username;
+            std::vector<uint8> passwordBlob;
+            if (!BattleNet::DecodeC2S_FrndSnCn(r, token, username, passwordBlob))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_FrndSnCr(token, 4 /* GLOBAL_NOT_IMPLEMENTED */));
+            return 1;
+        }
+        case BattleNet::FRND_SNDS:
+        {
+            uint32 token = 0;
+            if (!BattleNet::DecodeC2S_FrndSnTokenOnly(r, token))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_FrndSnDr(token, 4 /* GLOBAL_NOT_IMPLEMENTED */));
+            return 1;
+        }
+        case BattleNet::FRND_SCCK:
+        {
+            uint32 token = 0;
+            if (!BattleNet::DecodeC2S_FrndSnTokenOnly(r, token))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_FrndScCr(token, 0 /* GLOBAL_SUCCESS */, false));
+            return 1;
+        }
         default:
             return -1;
     }
@@ -1484,18 +1539,34 @@ int BnetSession::HandlePres(BattleNet::BitReader& r, uint8 cmd)
             if (!BattleNet::DecodeC2S_PresUpdt(r, handle, pid, val))
                 return r.IsIncomplete() ? 0 : -1;
 
+            int32 now = static_cast<int32>(std::time(nullptr));
             std::vector<std::pair<uint32, BattleNet::PresenceFieldVal>> pushFields;
-            pushFields.emplace_back(handle, val);
+
+            if (handle == BattleNet::PRESENCE_FIELD_FOCUS_TIME && val.ValueTag == BattleNet::PRESENCE_TYPE_UNKNOWN)
+            {
+                // Script_BNSetFocus sends (0x10009, unknownval) to refresh focus timestamp
+                val.ValueTag = BattleNet::PRESENCE_TYPE_S32;
+                val.IVal = now;
+            }
+
+            if (val.ValueTag != BattleNet::PRESENCE_TYPE_UNKNOWN)
+                pushFields.emplace_back(handle, val);
 
             if (handle == BattleNet::PRESENCE_FIELD_CUSTOM_MESSAGE && val.ValueTag == BattleNet::PRESENCE_TYPE_STRING_LITERAL)
             {
-                int32 now = static_cast<int32>(std::time(nullptr));
                 _account.BroadcastMsg = val.SVal;
                 _account.BroadcastTime = now;
                 BattleNet::PresenceFieldVal vt;
                 vt.ValueTag = BattleNet::PRESENCE_TYPE_S32;
                 vt.IVal = now;
                 pushFields.emplace_back(BattleNet::PRESENCE_FIELD_CUSTOM_MESSAGE_TIME, vt);
+            }
+            else if (handle == BattleNet::PRESENCE_FIELD_RICH_PRESENCE && val.ValueTag == BattleNet::PRESENCE_TYPE_STRING_LITERAL)
+            {
+                BattleNet::PresenceFieldVal vt;
+                vt.ValueTag = BattleNet::PRESENCE_TYPE_S32;
+                vt.IVal = now;
+                pushFields.emplace_back(BattleNet::PRESENCE_FIELD_RICH_PRESENCE_TIME, vt);
             }
             else if (handle == BattleNet::PRESENCE_FIELD_AFK && val.ValueTag == BattleNet::PRESENCE_TYPE_BOOL)
             {
@@ -1506,16 +1577,34 @@ int BnetSession::HandlePres(BattleNet::BitReader& r, uint8 cmd)
                 _dnd = val.BVal;
             }
 
-            std::vector<uint8> pkt = BattleNet::BuildS2C_PresUpdt(_account.Id, _account.Id, 1, pushFields);
-            SendAuroraPacket(pkt);
+            if (!pushFields.empty())
+            {
+                uint8 online = _liveToon.InWorld ? 1 : 0;
+                uint32 targetPid = (handle == BattleNet::PRESENCE_FIELD_FOCUS_TIME && _liveToon.InWorld)
+                    ? GetToonPresenceId()
+                    : _account.Id;
+                std::vector<uint8> pkt = BattleNet::BuildS2C_PresUpdt(targetPid, _account.Id, online, pushFields);
+                SendAuroraPacket(pkt);
 
-            for (auto const& fr : LoadFriends(_account.Id))
-                if (std::shared_ptr<BnetSession> peer = sBnetSocketMgr.FindSessionByAccountId(fr.AccountId))
-                    peer->SendAuroraPacket(pkt);
+                if (_liveToon.InWorld)
+                {
+                    for (auto const& fr : LoadFriends(_account.Id))
+                        if (std::shared_ptr<BnetSession> peer = sBnetSocketMgr.FindSessionByAccountId(fr.AccountId))
+                            peer->SendAuroraPacket(pkt);
+                }
+            }
 
             return 1;
         }
         case BattleNet::PRES_PRSU:
+        {
+            bool enabled = false;
+            if (!r.ReadBool(enabled))
+                return r.IsIncomplete() ? 0 : -1;
+
+            return 1;
+        }
+        case BattleNet::PRES_PRST:
         {
             bool enabled = false;
             if (!r.ReadBool(enabled))
@@ -1560,6 +1649,9 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
                 dst = sBnetSocketMgr.FindSessionByPresenceId(target.PresenceId);
             else if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_ID)
                 dst = sBnetSocketMgr.FindSessionByAccountId(target.AccountId);
+            else if (target.TargetTag == BattleNet::PlayerTarget::TAG_PROFILE_ADDRESS &&
+                target.ProfileAddr.Type == BattleNet::BNET_PROFILE_RECORD_ACCOUNT)
+                dst = sBnetSocketMgr.FindSessionByAccountId(static_cast<uint32>(target.ProfileAddr.Id));
             else if (target.TargetTag == BattleNet::PlayerTarget::TAG_TOON_NAME)
                 dst = sBnetSocketMgr.FindSessionByToonName(target.ToonName.Name);
 
@@ -1576,12 +1668,12 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
             }
 
             BattleNet::ToonFullName senderToon = _activeToon;
-            if (senderToon.Name.empty())
+            if (senderToon.Name.size() < 2)
             {
                 senderToon.Region = _account.Region;
                 senderToon.ProgramId = BattleNet::MakeFourCC("WoW");
                 senderToon.Realm = 1;
-                senderToon.Name = _account.FullName.GivenName.empty() ? "Player" : _account.FullName.GivenName;
+                senderToon.Name = GetFallbackToonName();
             }
 
             dst->SendAuroraPacket(BattleNet::BuildS2C_ChatWhsp(message, senderToon));
@@ -1610,7 +1702,7 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
             }
 
             uint8 chIdx = _nextChatChannelIdx;
-            _nextChatChannelIdx = static_cast<uint8>((_nextChatChannelIdx + 1) % 6);
+            _nextChatChannelIdx = static_cast<uint8>((_nextChatChannelIdx + 1) % BattleNet::MAX_BNET_CHAT_CHANNELS);
             sBnetSocketMgr.CreateConversation(shared_from_this(), chIdx, chType, token, target1, target2OrFlags);
             return 1;
         }
@@ -1622,7 +1714,7 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
             if (!BattleNet::DecodeC2S_ChatCInv(r, target, token, chIdx))
                 return r.IsIncomplete() ? 0 : -1;
 
-            if (chIdx >= 6)
+            if (chIdx >= BattleNet::MAX_BNET_CHAT_CHANNELS)
             {
                 SendAuroraPacket(BattleNet::BuildS2C_ChatCIfl(BattleNet::BNET_CHAT_ERR_NOT_IN_CHANNEL, token, chIdx));
                 return 1;
@@ -1644,7 +1736,7 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
             if (!BattleNet::DecodeC2S_ChatCLea(r, chIdx))
                 return r.IsIncomplete() ? 0 : -1;
 
-            if (chIdx < 6)
+            if (chIdx < BattleNet::MAX_BNET_CHAT_CHANNELS)
                 sBnetSocketMgr.LeaveConversation(shared_from_this(), chIdx);
             return 1;
         }
@@ -1655,7 +1747,7 @@ int BnetSession::HandleChat(BattleNet::BitReader& r, uint8 cmd)
             if (!BattleNet::DecodeC2S_ChatCMsg(r, message, chIdx))
                 return r.IsIncomplete() ? 0 : -1;
 
-            if (chIdx < 6)
+            if (chIdx < BattleNet::MAX_BNET_CHAT_CHANNELS)
                 sBnetSocketMgr.SendConversationMessage(shared_from_this(), chIdx, message);
             return 1;
         }
@@ -1712,6 +1804,54 @@ int BnetSession::HandleSupp(BattleNet::BitReader& r, uint8 cmd)
             }
 
             RecordReport(targetId, reasonStr, hasNote ? note : "");
+            return 1;
+        }
+        default:
+            return -1;
+    }
+}
+
+int BnetSession::HandleCach(BattleNet::BitReader& r, uint8 cmd)
+{
+    if (!_authenticated)
+        return -1;
+
+    switch (cmd)
+    {
+        case BattleNet::CACH_SVRQ:
+        {
+            uint32 token = 0;
+            uint32 usageFcc = 0;
+            uint32 regionFcc = 0;
+            if (!BattleNet::DecodeC2S_CachSvRq(r, token, usageFcc, regionFcc))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_CachSvRs(token, 4 /* GLOBAL_NOT_IMPLEMENTED */));
+            return 1;
+        }
+        case BattleNet::CACH_CNRQ:
+        {
+            uint32 token = 0;
+            std::array<uint8, 40> handle = {};
+            if (!BattleNet::DecodeC2S_CachCnRq(r, token, handle))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_CachCnRs(token, 4 /* GLOBAL_NOT_IMPLEMENTED */, handle));
+            return 1;
+        }
+        case BattleNet::CACH_NEWS:
+        {
+            uint32 token = 0;
+            uint8 maxItems = 0;
+            bool hasRefTime = false;
+            int32 refTime = 0;
+            uint8 direction = 0;
+            uint32 channelFcc = 0;
+            uint32 itemNameFcc = 0;
+            if (!BattleNet::DecodeC2S_CachNews(r, token, maxItems, hasRefTime, refTime, direction, channelFcc, itemNameFcc))
+                return r.IsIncomplete() ? 0 : -1;
+
+            SendAuroraPacket(BattleNet::BuildS2C_CachNews(token, 0 /* GLOBAL_SUCCESS */));
             return 1;
         }
         default:
@@ -1817,6 +1957,12 @@ uint32 BnetSession::ResolveTargetAccountId(BattleNet::PlayerTarget const& target
     if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_ID)
         return target.AccountId;
 
+    if (target.TargetTag == BattleNet::PlayerTarget::TAG_PROFILE_ADDRESS)
+    {
+        if (target.ProfileAddr.Type == BattleNet::BNET_PROFILE_RECORD_ACCOUNT)
+            return static_cast<uint32>(target.ProfileAddr.Id);
+    }
+
     if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_MAIL)
     {
         BnetAccountInfo acc;
@@ -1867,15 +2013,16 @@ bool BnetSession::IsBlockedBetween(uint32 accountA, uint32 accountB)
 
 void BnetSession::RecordReport(uint32 targetAccountId, std::string const& reason, std::string const& note)
 {
+    std::string clampedNote = ClampUtf8Bytes(note, 255);
     LoginDatabasePreparedStatement* stmt = LoginDatabase.GetPreparedStatement(LOGIN_INS_BNET_REPORT);
     stmt->SetData(0, _account.Id);
     stmt->SetData(1, targetAccountId);
     stmt->SetData(2, reason);
-    stmt->SetData(3, note);
+    stmt->SetData(3, clampedNote);
     LoginDatabase.Execute(stmt);
 
     LOG_INFO("server.battlenet", "Battle.net report recorded: reporterAccountId={}, targetAccountId={}, reason='{}', note='{}'",
-        _account.Id, targetAccountId, reason, note);
+        _account.Id, targetAccountId, reason, clampedNote);
 }
 
 std::vector<BattleNet::FriendInviteAdd> BnetSession::LoadIncomingInvites(uint32 accountId)

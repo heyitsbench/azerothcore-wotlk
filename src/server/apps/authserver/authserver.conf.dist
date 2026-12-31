@@ -249,18 +249,20 @@ BattleNet.BindIP = ""
 #
 #    BattleNet.EnableRC4
 #        Description: Enable Aurora RC4 stream encryption (Conn::EEnc) after SRP-6a verification.
-#                     Disabling this sends post-auth Aurora traffic in plaintext.
+#                     Required by both stock 2010 Battle.net.dll and Battle.net-prearxan.dll
+#                     (unencrypted Auth::Lgon / Auth::Recn Success is rejected with error 103).
 #        Default:     1 - (Enabled)
-#                     0 - (Disabled)
+#                     0 - (Disabled - custom test clients only)
 
 BattleNet.EnableRC4 = 1
 
 #
 #    BattleNet.UseAuthModule
 #        Description: Require the 2010 Password.dll SRP-6a authentication module handshake.
-#                     Disabling this bypasses password verification (development/testing only).
+#                     Required by both stock 2010 Battle.net.dll and Battle.net-prearxan.dll
+#                     to negotiate RC4 encryption (unencrypted Auth::Lgon is rejected with error 103).
 #        Default:     1 - (Enabled)
-#                     0 - (Disabled - bypasses password authentication)
+#                     0 - (Disabled - bypasses password auth; custom test clients only)
 
 BattleNet.UseAuthModule = 1
 

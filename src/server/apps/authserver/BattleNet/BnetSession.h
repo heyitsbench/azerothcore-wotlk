@@ -25,6 +25,7 @@
 #include "Define.h"
 #include "QueryResult.h"
 #include "Socket.h"
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -73,6 +74,7 @@ public:
     [[nodiscard]] BattleNet::ToonFullName const& GetActiveToon() const { return _activeToon; }
 
     void QueueLiveToonPresence(BattleNet::BnetLiveToonPresence const& presence);
+    void MarkReplacedByNewSession() { _replaced.store(true); }
     std::vector<uint8> BuildToonPresencePacket(uint8 online) const;
     std::vector<uint8> BuildAccountPresencePacket(uint8 online) const;
     void SendPresencePacketsTo(BnetSession& recipient, uint8 online) const;
@@ -100,6 +102,7 @@ private:
     int HandlePres(BattleNet::BitReader& r, uint8 cmd);
     int HandleChat(BattleNet::BitReader& r, uint8 cmd);
     int HandleSupp(BattleNet::BitReader& r, uint8 cmd);
+    int HandleCach(BattleNet::BitReader& r, uint8 cmd);
 
     void CheckIpCallback(PreparedQueryResult result);
     void RealmListCountsCallback(PreparedQueryResult result);
@@ -136,6 +139,7 @@ private:
     AuthStage _authStage = STAGE_INIT;
     bool _authenticated = false;
     bool _loggedOutGracefully = false;
+    std::atomic<bool> _replaced = false;
     std::array<uint8, 32> _recnNonce = {};
     BnetAccountInfo _account;
     BnetGameAccountInfo _selectedGameAccount;

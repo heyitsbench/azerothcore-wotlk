@@ -53,10 +53,11 @@ namespace BattleNet
         void WriteS32Biased(int32 value);
         void WriteS64Biased(int64 value);
         void WriteFloat(float value);
+        void WriteDouble(double value);
         void WriteFourCC(uint32 value);
         void AlignByte();
         void WriteBytes(uint8 const* data, std::size_t len);
-        void WriteString(std::string const& str, int lenBits, uint32 minLen = 0);
+        void WriteString(std::string const& str, int lenBits, uint32 minLen = 0, uint32 maxLen = 0xFFFFFFFFu);
         void WritePadding(int bitCount);
 
         [[nodiscard]] std::vector<uint8> const& GetBuffer() const { return _buffer; }
@@ -109,7 +110,8 @@ namespace BattleNet
         CH_FRND = 3,
         CH_PRES = 4,
         CH_CHAT = 5,
-        CH_SUPP = 7
+        CH_SUPP = 7,
+        CH_CACH = 11
     };
 
     enum AuthCmd : uint8
@@ -161,7 +163,26 @@ namespace BattleNet
         FRND_BLAF = 9,
         FRND_BLRM = 10,
         FRND_GFFR = 11,
-        FRND_FRFR = 12
+        FRND_FRFR = 12,
+        FRND_SNRQ = 13,
+        FRND_SNFR = 14,
+        FRND_SNCN = 15,
+        FRND_SNCR = 16,
+        FRND_SNDS = 17,
+        FRND_SNDR = 18,
+        FRND_SCCK = 19,
+        FRND_SCCR = 20
+    };
+
+    enum CachCmd : uint8
+    {
+        CACH_SVRQ = 0,
+        CACH_CNRQ = 1,
+        CACH_SVRS = 3,
+        CACH_CNRS = 4,
+        CACH_PUBL = 7,
+        CACH_WRRS = 8,
+        CACH_NEWS = 9
     };
 
     enum PresCmd : uint8
@@ -322,11 +343,21 @@ namespace BattleNet
         bool BVal = false;
         uint32 FourCC = 0;
         std::string SVal;
+        uint16 TableId = 0;
+        uint16 TableOffset = 0;
         std::vector<uint8> Opaque;
         ToonFullName ToonName;
         AccountFullName AccountName;
         ProfileRecordAddress ProfileAddr;
         ToonHandle ToonId;
+        uint32 AccountInfoId = 0;
+        uint8 AccountInfoRegion = BNET_REGION_US;
+        uint8 GameAcctRegion = BNET_REGION_US;
+        uint32 GameAcctProgram = 0;
+        uint32 GameAcctId = 0;
+        uint64 AchievementId = 0;
+        int32 AchievementCompletion = 0;
+        uint16 MmqVersion = 0;
     };
 
     struct FriendAddAccount
@@ -377,6 +408,8 @@ namespace BattleNet
     bool DecodeC2S_FrndFNot(BitReader& r, bool& isChar, uint32& accountId, ToonHandle& toon, std::string& note);
     bool DecodeC2S_FrndBlAdOrRm(BitReader& r, PlayerTarget& target);
     bool DecodeC2S_FrndGFFr(BitReader& r, uint32& accountId, uint32& token);
+    bool DecodeC2S_FrndSnTokenOnly(BitReader& r, uint32& token);
+    bool DecodeC2S_FrndSnCn(BitReader& r, uint32& token, std::string& username, std::vector<uint8>& passwordBlob);
     bool DecodeC2S_PresUpdt(BitReader& r, uint32& handle, uint32& presenceId, PresenceFieldVal& val);
     bool DecodeC2S_ChatWhsp(BitReader& r, PlayerTarget& target, std::string& message);
     bool DecodeC2S_ChatCCIn(BitReader& r, uint32& token, uint8& channelType, PlayerTarget& target1,
@@ -387,6 +420,10 @@ namespace BattleNet
     bool DecodeC2S_ChatCSpm(BitReader& r, PlayerTarget& target);
     bool DecodeC2S_SuppCmpl(BitReader& r, uint8& code, bool& hasNote, std::string& note,
         bool& isPlayerTarget, PlayerTarget& target);
+    bool DecodeC2S_CachSvRq(BitReader& r, uint32& token, uint32& usageFourCC, uint32& regionFourCC);
+    bool DecodeC2S_CachCnRq(BitReader& r, uint32& token, std::array<uint8, 40>& handle);
+    bool DecodeC2S_CachNews(BitReader& r, uint32& token, uint8& maxItems, bool& hasRefTime, int32& refTime,
+        uint8& direction, uint32& channelFourCC, uint32& itemNameFourCC);
 
     // S2C packet builders
     std::vector<uint8> BuildS2C_ConnNul();
@@ -427,6 +464,10 @@ namespace BattleNet
     std::vector<uint8> BuildS2C_FrndBlAF(uint16 errorCode);
     std::vector<uint8> BuildS2C_FrndFrFr(uint32 token, uint16 resultCode,
         std::vector<std::pair<uint32, AccountFullName>> const& friends);
+    std::vector<uint8> BuildS2C_FrndSnFr(uint32 token, uint16 errorCode);
+    std::vector<uint8> BuildS2C_FrndSnCr(uint32 token, uint16 errorCode);
+    std::vector<uint8> BuildS2C_FrndSnDr(uint32 token, uint16 errorCode);
+    std::vector<uint8> BuildS2C_FrndScCr(uint32 token, uint16 errorCode, bool connected);
 
     std::vector<uint8> BuildS2C_PresSpecAllWoW();
     std::vector<uint8> BuildS2C_PresUpdt(uint32 idLocal, uint32 idMaster, uint8 online,
@@ -444,6 +485,10 @@ namespace BattleNet
         std::vector<std::pair<uint32, uint32>> const& handleAndPresence);
     std::vector<uint8> BuildS2C_ChatCMemLeave(uint8 channelIndex, uint32 memberHandle, uint16 reason);
     std::vector<uint8> BuildS2C_ChatCMsg(uint32 senderMemberHandle, std::string const& message, uint8 channelIndex);
+
+    std::vector<uint8> BuildS2C_CachSvRs(uint32 token, uint16 errorCode);
+    std::vector<uint8> BuildS2C_CachCnRs(uint32 token, uint16 errorCode, std::array<uint8, 40> const& handle);
+    std::vector<uint8> BuildS2C_CachNews(uint32 token, uint16 errorCode);
 }
 
 #endif // AZEROTHCORE_BNET_BITSTREAM_H

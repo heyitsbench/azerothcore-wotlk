@@ -118,24 +118,28 @@ namespace BattleNet
         BNET_REGION_NONE    = 255
     };
 
-    // Battle.net authentication error codes handled by Wow.exe BattlenetLogin::LogonResultBN
+    // Battle.net authentication error codes (exact 2010 Battle.net.dll localized error table)
     enum BnetAuthError : uint16
     {
         BNET_AUTH_OK                        = 0,
         BNET_AUTH_BAD_SERVER_PROOF          = 103,
         BNET_AUTH_INVALID_CREDENTIALS       = 104,
         BNET_AUTH_DISCONNECTED              = 105,
+        BNET_AUTH_TIMEOUT                   = 106,
         BNET_AUTH_DISCONNECTED_ALT          = 106,
-        BNET_AUTH_NO_GAME_ACCOUNT           = 107,
-        BNET_AUTH_UNKNOWN_ACCOUNT           = 108,
-        BNET_AUTH_BAD_VERSION               = 109,
+        BNET_AUTH_NO_SC2_GAME_ACCOUNT       = 107,
+        BNET_AUTH_INVALID_TOKEN             = 108,
+        BNET_AUTH_INVALID_PROGRAM           = 109,
+        BNET_AUTH_BAD_VERSION               = 112,
         BNET_AUTH_AUTH_OUTAGE               = 113,
         BNET_AUTH_ALREADY_ONLINE            = 115,
+        BNET_AUTH_UNKNOWN_ACCOUNT           = 116,
         BNET_AUTH_TOO_FAST                  = 123,
         BNET_AUTH_USE_GRUNT                 = 124,
         BNET_AUTH_NO_GAME_ACCOUNTS_REGION   = 140,
         BNET_AUTH_ACCOUNT_LOCKED            = 141,
         BNET_AUTH_CANT_RESUME_SESSION       = 142,
+        BNET_AUTH_NO_GAME_ACCOUNT           = 201,
         BNET_AUTH_BANNED                    = 202,
         BNET_AUTH_SUSPENDED                 = 203,
         BNET_AUTH_GAME_ACCOUNT_LOCKED       = 204,
@@ -146,12 +150,12 @@ namespace BattleNet
         BNET_AUTH_ANTI_INDULGENCE           = 211
     };
 
-    // Failure detail choice discriminator inside S2C Auth::Lgon Failure
+    // Failure detail choice discriminator inside S2C Auth::Lgon / Auth::Recn Failure
     enum BnetAuthFailureDetail : uint8
     {
-        BNET_AUTH_FAIL_PATCH_REQUIRED = 0,
-        BNET_AUTH_FAIL_ERROR          = 1,
-        BNET_AUTH_FAIL_MODULE_ERROR   = 2
+        BNET_AUTH_FAIL_PATCH_REQUIRED   = 0,
+        BNET_AUTH_FAIL_ERROR            = 1,
+        BNET_AUTH_FAIL_VERSION_CHECK_OK = 2
     };
 
     // 2010 Auth::Prf module payload opcodes (Password, SelectGameAccount, Thumbprint, Token, Matrix, PIN, Survey)
@@ -240,16 +244,23 @@ namespace BattleNet
         PRESENCE_TYPE_ACCOUNT_INFO           = 21,
         PRESENCE_TYPE_TOON_HANDLE            = 22,
         PRESENCE_TYPE_GAME_ACCOUNT_HANDLE    = 23,
+        PRESENCE_TYPE_ACHIEVEMENT            = 24,
+        PRESENCE_TYPE_FIELDVAL_S2_MAP_HANDLE = 20, // C2S Presence::FieldVal union tag for S2Map::Handle
+        PRESENCE_TYPE_FIELDVAL_S2_GAME_INFO  = 21, // C2S Presence::FieldVal union tag for S2GameInfo
+        PRESENCE_TYPE_FIELDVAL_S2_ADVERT     = 22, // C2S Presence::FieldVal union tag for S2GameAdvert
+        PRESENCE_TYPE_FIELDVAL_ACCOUNT_INFO  = 23, // C2S Presence::FieldVal union tag for AccountInfo
         PRESENCE_TYPE_FIELDVAL_TOON_HANDLE   = 24, // C2S Presence::FieldVal union tag for Toon::Handle
-        PRESENCE_TYPE_FIELDVAL_ACCOUNT_ID    = 26  // C2S Presence::FieldVal union tag for Account::Id
+        PRESENCE_TYPE_FIELDVAL_GAME_ACCOUNT  = 25, // C2S Presence::FieldVal union tag for GameAccount::Handle
+        PRESENCE_TYPE_FIELDVAL_ACCOUNT_ID    = 26, // C2S Presence::FieldVal union tag for Account::Id
+        PRESENCE_TYPE_FIELDVAL_ACHIEVEMENT   = 27, // C2S Presence::FieldVal union tag for Achievement
+        PRESENCE_TYPE_FIELDVAL_MMQ           = 28  // C2S Presence::FieldVal union tag for MatchMakerQueue
     };
 
-    // Friend invitation response choice in C2S Frnd::FrRs
+    // Friend invitation response choice in C2S Frnd::FrRs (1-bit wire choice: 0=Accept, 1=Decline)
     enum BnetFriendInviteChoice : uint8
     {
         BNET_FRIEND_INVITE_ACCEPT  = 0,
-        BNET_FRIEND_INVITE_DECLINE = 1,
-        BNET_FRIEND_INVITE_BLOCK   = 2
+        BNET_FRIEND_INVITE_DECLINE = 1
     };
 
     // Friend operation result codes in S2C Frnd::FrRe / Frnd::FrFr
@@ -295,6 +306,9 @@ namespace BattleNet
         BNET_CHAT_MEMBER_OP_JOIN          = 1,
         BNET_CHAT_MEMBER_OP_UPDATE_STATUS = 2
     };
+
+    // Battlenet::Chat::ClientChannelIndex is u3 [0..6] (7 active channel slots)
+    constexpr uint8 MAX_BNET_CHAT_CHANNELS = 7;
 
     // Base offset separating synthetic character presence IDs from account presence IDs
     constexpr uint32 PRESENCE_TOON_ID_BASE = 0x100000u;

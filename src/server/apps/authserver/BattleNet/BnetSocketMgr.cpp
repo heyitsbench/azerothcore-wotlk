@@ -75,6 +75,11 @@ bool BnetSocketMgr::LoadConfiguration()
     BattleNet::SchnorrKey128 pubY = BattleNet::DeriveSchnorrPublicKey(_config.SchnorrPrivKey);
     LOG_INFO("server.battlenet", "Battle.net Aurora server configured (RC4={}, AuthModule={}, PingTimeout={}ms)",
         _config.EnableRC4 ? "ON" : "OFF", _config.UseAuthModule ? "ON" : "OFF", _config.PingTimeoutMs);
+    if (!_config.EnableRC4 || !_config.UseAuthModule)
+    {
+        LOG_WARN("server.battlenet", "BattleNet.EnableRC4=0 or BattleNet.UseAuthModule=0 is set. "
+            "Both stock 2010 Battle.net.dll and Battle.net-prearxan.dll reject unencrypted Auth::Lgon/Auth::Recn Success with error 103.");
+    }
     LOG_DEBUG("server.battlenet", "Battle.net Schnorr public key (Config.wtf bnetSchnorrPubKey): {}",
         BattleNet::BytesToUpperHex(pubY.data(), pubY.size()));
 
@@ -143,8 +148,34 @@ void BnetSocketMgr::RegisterAuthenticatedSession(std::shared_ptr<BnetSession> co
     if (!session || session->GetAccountId() == 0)
         return;
 
-    std::lock_guard<std::mutex> lock(_registryMutex);
-    _sessionsByAccount[session->GetAccountId()] = session;
+    std::shared_ptr<BnetSession> displaced;
+    {
+        std::lock_guard<std::mutex> lock(_registryMutex);
+        auto it = _sessionsByAccount.find(session->GetAccountId());
+        if (it != _sessionsByAccount.end())
+        {
+            std::shared_ptr<BnetSession> existing = it->second.lock();
+            if (existing && existing.get() != session.get())
+                displaced = std::move(existing);
+        }
+    }
+
+    if (displaced)
+    {
+        displaced->MarkReplacedByNewSession();
+        UnregisterSession(displaced->GetAccountId(), displaced.get());
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_registryMutex);
+        _sessionsByAccount[session->GetAccountId()] = session;
+    }
+
+    if (displaced)
+    {
+        displaced->SendAuroraPacket(BattleNet::BuildS2C_ConnBoom(BattleNet::BNET_AUTH_ALREADY_ONLINE));
+        displaced->DelayedCloseSocket();
+    }
 }
 
 void BnetSocketMgr::UnregisterSession(uint32 accountId, BnetSession const* session)
@@ -477,6 +508,11 @@ std::shared_ptr<BnetSession> BnetSocketMgr::ResolveTargetLocked(BattleNet::Playe
             : target.PresenceId;
     else if (target.TargetTag == BattleNet::PlayerTarget::TAG_ACCOUNT_ID)
         accountId = target.AccountId;
+    else if (target.TargetTag == BattleNet::PlayerTarget::TAG_PROFILE_ADDRESS)
+    {
+        if (target.ProfileAddr.Type == BattleNet::BNET_PROFILE_RECORD_ACCOUNT)
+            accountId = static_cast<uint32>(target.ProfileAddr.Id);
+    }
     else if (target.TargetTag == BattleNet::PlayerTarget::TAG_TOON_NAME)
     {
         for (auto it = _sessionsByAccount.begin(); it != _sessionsByAccount.end(); )
@@ -513,13 +549,14 @@ std::shared_ptr<BnetSession> BnetSocketMgr::ResolveTargetLocked(BattleNet::Playe
 
 bool BnetSocketMgr::TryAllocateChannelIndexLocked(uint32 accountId, uint8 preferred, uint8& outIdx) const
 {
-    if (preferred < 6 && _accountChannelToConv.find({ accountId, preferred }) == _accountChannelToConv.end())
+    if (preferred < BattleNet::MAX_BNET_CHAT_CHANNELS &&
+        _accountChannelToConv.find({ accountId, preferred }) == _accountChannelToConv.end())
     {
         outIdx = preferred;
         return true;
     }
 
-    for (uint8 idx = 0; idx < 6; ++idx)
+    for (uint8 idx = 0; idx < BattleNet::MAX_BNET_CHAT_CHANNELS; ++idx)
     {
         if (_accountChannelToConv.find({ accountId, idx }) == _accountChannelToConv.end())
         {
@@ -572,7 +609,7 @@ void BnetSocketMgr::CreateConversation(std::shared_ptr<BnetSession> const& creat
 
             std::vector<std::shared_ptr<BnetSession>> candidates;
             if (std::shared_ptr<BnetSession> peer1 = ResolveTargetLocked(target1))
-                if (peer1->GetAccountId() != creator->GetAccountId())
+                if (peer1->GetAccountId() != creator->GetAccountId() && peer1->IsInWorld())
                     candidates.push_back(peer1);
 
             uint32 target2AcctId = (target2OrFlags >= BattleNet::PRESENCE_TOON_ID_BASE)
@@ -583,7 +620,7 @@ void BnetSocketMgr::CreateConversation(std::shared_ptr<BnetSession> const& creat
                 auto it = _sessionsByAccount.find(target2AcctId);
                 if (it != _sessionsByAccount.end())
                     if (std::shared_ptr<BnetSession> peer2 = it->second.lock())
-                        if (std::find(candidates.begin(), candidates.end(), peer2) == candidates.end())
+                        if (peer2->IsInWorld() && std::find(candidates.begin(), candidates.end(), peer2) == candidates.end())
                             candidates.push_back(peer2);
             }
 

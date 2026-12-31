@@ -146,6 +146,13 @@ namespace BattleNet
         WriteU32(raw);
     }
 
+    void BitWriter::WriteDouble(double value)
+    {
+        uint64 raw = 0;
+        std::memcpy(&raw, &value, sizeof(raw));
+        WriteU64(raw);
+    }
+
     void BitWriter::WriteFourCC(uint32 value)
     {
         WriteBits(value, 32);
@@ -174,10 +181,19 @@ namespace BattleNet
         _bitPos += len * 8;
     }
 
-    void BitWriter::WriteString(std::string const& str, int lenBits, uint32 minLen)
+    void BitWriter::WriteString(std::string const& str, int lenBits, uint32 minLen, uint32 maxLen)
     {
+        uint32 maxRaw = (lenBits >= 32) ? 0xFFFFFFFFu : ((1u << lenBits) - 1u);
+        uint32 limit = (maxRaw > 0xFFFFFFFFu - minLen) ? 0xFFFFFFFFu : (minLen + maxRaw);
+        if (maxLen < limit)
+            limit = maxLen;
+        if (limit < minLen)
+            limit = minLen;
+
         uint32 len = static_cast<uint32>(str.size());
-        uint32 maxRaw = (1u << lenBits) - 1u;
+        if (len > limit)
+            len = limit;
+
         if (len < minLen)
         {
             WriteBits(0u, lenBits);
@@ -190,12 +206,6 @@ namespace BattleNet
         }
 
         uint32 encoded = len - minLen;
-        if (encoded > maxRaw)
-        {
-            encoded = maxRaw;
-            len = encoded + minLen;
-        }
-
         WriteBits(encoded, lenBits);
         WriteBytes(len > 0 ? reinterpret_cast<uint8 const*>(str.data()) : nullptr, len);
     }
@@ -470,8 +480,8 @@ namespace BattleNet
     {
         void WriteAccountFullName(BitWriter& w, AccountFullName const& fn)
         {
-            w.WriteString(fn.GivenName, 8, 0);
-            w.WriteString(fn.Surname, 8, 0);
+            w.WriteString(fn.GivenName, 8, 0, 128);
+            w.WriteString(fn.Surname, 8, 0, 128);
         }
 
         bool ReadAccountFullName(BitReader& r, AccountFullName& fn)
@@ -484,7 +494,7 @@ namespace BattleNet
             w.WriteU8(tn.Region);
             w.WriteFourCC(tn.ProgramId);
             w.WriteU32(tn.Realm);
-            w.WriteString(tn.Name, 7, 2);
+            w.WriteString(tn.Name, 7, 2, 100);
         }
 
         bool ReadToonFullName(BitReader& r, ToonFullName& tn)
@@ -558,7 +568,7 @@ namespace BattleNet
             {
                 case PlayerTarget::TAG_PRESENCE_ID:     w.WriteU32(pt.PresenceId); break;
                 case PlayerTarget::TAG_TOON_NAME:       WriteToonFullName(w, pt.ToonName); break;
-                case PlayerTarget::TAG_ACCOUNT_MAIL:    w.WriteString(pt.AccountMail, 9, 3); break;
+                case PlayerTarget::TAG_ACCOUNT_MAIL:    w.WriteString(pt.AccountMail, 9, 3, 320); break;
                 case PlayerTarget::TAG_ACCOUNT_ID:      w.WriteU32(pt.AccountId); break;
                 case PlayerTarget::TAG_PROFILE_ADDRESS: WriteProfileAddress(w, pt.ProfileAddr); break;
                 default: break;
@@ -577,12 +587,12 @@ namespace BattleNet
             if (fr.HasCustomMsg)
             {
                 w.WriteS32Biased(fr.CustomMsgTime);
-                w.WriteString(fr.CustomMsg, 9, 0);
+                w.WriteString(fr.CustomMsg, 9, 0, 508);
             }
 
             w.WriteBool(fr.HasNote);
             if (fr.HasNote)
-                w.WriteString(fr.Note, 9, 0);
+                w.WriteString(fr.Note, 9, 0, 508);
 
             w.WriteS32Biased(fr.LastOnline);
         }
@@ -595,7 +605,7 @@ namespace BattleNet
             WriteProfileAddress(w, inv.Profile);
             w.WriteBool(inv.HasMsg);
             if (inv.HasMsg)
-                w.WriteString(inv.Msg, 9, 0);
+                w.WriteString(inv.Msg, 9, 0, 508);
 
             w.WriteBool(inv.PopupToast);
             w.WriteS32Biased(inv.CreatedTime);
@@ -610,27 +620,29 @@ namespace BattleNet
 
         WoWSpecDef const kWoWSpecs[] =
         {
-            { PRESENCE_FIELD_ONLINE,              PRESENCE_TYPE_U8,             false },
-            { PRESENCE_FIELD_ONLINE_TIME,         PRESENCE_TYPE_S32,            false },
-            { PRESENCE_FIELD_ACCOUNT_NAME,        PRESENCE_TYPE_ACCOUNT_NAME,   false },
-            { PRESENCE_FIELD_ACCOUNT_ID,          PRESENCE_TYPE_U32,            false },
-            { PRESENCE_FIELD_LAST_ONLINE,         PRESENCE_TYPE_S32,            false },
-            { PRESENCE_FIELD_NOTE,                PRESENCE_TYPE_STRING_LITERAL, true  },
-            { PRESENCE_FIELD_FOCUS_TIME,          PRESENCE_TYPE_S32,            false },
-            { PRESENCE_FIELD_RICH_PRESENCE,       PRESENCE_TYPE_STRING_LITERAL, true  },
-            { PRESENCE_FIELD_RICH_PRESENCE_TIME,  PRESENCE_TYPE_S32,            false },
-            { PRESENCE_FIELD_CUSTOM_MESSAGE,      PRESENCE_TYPE_STRING_LITERAL, true  },
-            { PRESENCE_FIELD_CUSTOM_MESSAGE_TIME, PRESENCE_TYPE_S32,            false },
-            { PRESENCE_FIELD_TOON_FULL_NAME,      PRESENCE_TYPE_TOON_FULL_NAME, false },
-            { PRESENCE_FIELD_AFK,                 PRESENCE_TYPE_BOOL,           true  },
-            { PRESENCE_FIELD_DND,                 PRESENCE_TYPE_BOOL,           true  },
-            { PRESENCE_FIELD_WOW_REALM,           PRESENCE_TYPE_STRING_LITERAL, false },
-            { PRESENCE_FIELD_WOW_RACE,            PRESENCE_TYPE_STRING_LITERAL, false },
-            { PRESENCE_FIELD_WOW_CLASS,           PRESENCE_TYPE_STRING_LITERAL, false },
-            { PRESENCE_FIELD_WOW_GUILD,           PRESENCE_TYPE_STRING_LITERAL, false },
-            { PRESENCE_FIELD_WOW_LEVEL,           PRESENCE_TYPE_U8,             false },
-            { PRESENCE_FIELD_WOW_ZONE,            PRESENCE_TYPE_STRING_LITERAL, false },
-            { PRESENCE_FIELD_WOW_FACTION,         PRESENCE_TYPE_U8,             false }
+            { PRESENCE_FIELD_ONLINE,              PRESENCE_TYPE_U8,              false },
+            { PRESENCE_FIELD_ONLINE_TIME,         PRESENCE_TYPE_S32,             false },
+            { PRESENCE_FIELD_ACCOUNT_NAME,        PRESENCE_TYPE_ACCOUNT_NAME,    false },
+            { PRESENCE_FIELD_ACCOUNT_ID,          PRESENCE_TYPE_U32,             false },
+            { PRESENCE_FIELD_ACCOUNT_PROFILE,     PRESENCE_TYPE_PROFILE_ADDRESS, false },
+            { PRESENCE_FIELD_LAST_ONLINE,         PRESENCE_TYPE_S32,             false },
+            { PRESENCE_FIELD_NOTE,                PRESENCE_TYPE_STRING_LITERAL,  true  },
+            { PRESENCE_FIELD_FOCUS_TIME,          PRESENCE_TYPE_S32,             true  },
+            { PRESENCE_FIELD_RICH_PRESENCE,       PRESENCE_TYPE_STRING_LITERAL,  true  },
+            { PRESENCE_FIELD_RICH_PRESENCE_TIME,  PRESENCE_TYPE_S32,             false },
+            { PRESENCE_FIELD_CUSTOM_MESSAGE,      PRESENCE_TYPE_STRING_LITERAL,  true  },
+            { PRESENCE_FIELD_CUSTOM_MESSAGE_TIME, PRESENCE_TYPE_S32,             false },
+            { PRESENCE_FIELD_TOON_FULL_NAME,      PRESENCE_TYPE_TOON_FULL_NAME,  false },
+            { PRESENCE_FIELD_HAS_VOICE,           PRESENCE_TYPE_BOOL,            false },
+            { PRESENCE_FIELD_AFK,                 PRESENCE_TYPE_BOOL,            true  },
+            { PRESENCE_FIELD_DND,                 PRESENCE_TYPE_BOOL,            true  },
+            { PRESENCE_FIELD_WOW_REALM,           PRESENCE_TYPE_STRING_LITERAL,  false },
+            { PRESENCE_FIELD_WOW_RACE,            PRESENCE_TYPE_STRING_LITERAL,  false },
+            { PRESENCE_FIELD_WOW_CLASS,           PRESENCE_TYPE_STRING_LITERAL,  false },
+            { PRESENCE_FIELD_WOW_GUILD,           PRESENCE_TYPE_STRING_LITERAL,  false },
+            { PRESENCE_FIELD_WOW_LEVEL,           PRESENCE_TYPE_U8,              false },
+            { PRESENCE_FIELD_WOW_ZONE,            PRESENCE_TYPE_STRING_LITERAL,  false },
+            { PRESENCE_FIELD_WOW_FACTION,         PRESENCE_TYPE_U8,              false }
         };
 
         std::vector<uint8> EncodePresenceSlice(PresenceFieldVal const& v)
@@ -646,9 +658,16 @@ namespace BattleNet
                 case PRESENCE_TYPE_S32:                  w.WriteS32Biased(static_cast<int32>(v.IVal)); break;
                 case PRESENCE_TYPE_U64:                  w.WriteU64(v.UVal); break;
                 case PRESENCE_TYPE_S64:                  w.WriteS64Biased(v.IVal); break;
+                case PRESENCE_TYPE_FLOAT32:              w.WriteFloat(static_cast<float>(v.DVal)); break;
+                case PRESENCE_TYPE_FLOAT64:              w.WriteDouble(v.DVal); break;
                 case PRESENCE_TYPE_BOOL:                 w.WriteBool(v.BVal); break;
                 case PRESENCE_TYPE_FOURCC:               w.WriteFourCC(v.FourCC); break;
-                case PRESENCE_TYPE_STRING_LITERAL:       w.WriteString(v.SVal, 9, 0); break;
+                case PRESENCE_TYPE_STRING_LITERAL:       w.WriteString(v.SVal, 9, 0, 508); break;
+                case PRESENCE_TYPE_STRING_TABLE_ENTRY:
+                case PRESENCE_TYPE_IMAGE_TABLE_ENTRY:
+                    w.WriteU16(v.TableOffset);
+                    w.WriteU16(v.TableId);
+                    break;
                 case PRESENCE_TYPE_OPAQUE_DATA:
                 {
                     uint32 n = static_cast<uint32>(v.Opaque.size() > 127 ? 127 : v.Opaque.size());
@@ -659,9 +678,24 @@ namespace BattleNet
                 case PRESENCE_TYPE_TOON_FULL_NAME:       WriteToonFullName(w, v.ToonName); break;
                 case PRESENCE_TYPE_ACCOUNT_NAME:         WriteAccountFullName(w, v.AccountName); break;
                 case PRESENCE_TYPE_PROFILE_ADDRESS:      WriteProfileAddress(w, v.ProfileAddr); break;
+                case PRESENCE_TYPE_ACCOUNT_INFO:
+                case PRESENCE_TYPE_FIELDVAL_ACCOUNT_INFO:
+                    w.WriteU32(v.AccountInfoId);
+                    w.WriteU8(v.AccountInfoRegion);
+                    WriteAccountFullName(w, v.AccountName);
+                    break;
                 case PRESENCE_TYPE_TOON_HANDLE:
                 case PRESENCE_TYPE_FIELDVAL_TOON_HANDLE: WriteToonHandle(w, v.ToonId); break;
+                case PRESENCE_TYPE_FIELDVAL_GAME_ACCOUNT:
+                    w.WriteU8(v.GameAcctRegion);
+                    w.WriteFourCC(v.GameAcctProgram);
+                    w.WriteU32(v.GameAcctId);
+                    break;
                 case PRESENCE_TYPE_FIELDVAL_ACCOUNT_ID:  w.WriteU32(static_cast<uint32>(v.UVal)); break;
+                case PRESENCE_TYPE_FIELDVAL_ACHIEVEMENT:
+                    w.WriteU64(v.AchievementId);
+                    w.WriteS32Biased(v.AchievementCompletion);
+                    break;
                 default: break;
             }
 
@@ -734,7 +768,7 @@ namespace BattleNet
     {
         out.Responses.clear();
         uint64 count = 0;
-        if (!r.ReadBits(3, count))
+        if (!r.ReadBits(3, count) || count > 4)
             return false;
 
         out.Responses.resize(static_cast<std::size_t>(count));
@@ -842,6 +876,24 @@ namespace BattleNet
         return r.ReadU32(accountId) && r.ReadU32(token);
     }
 
+    bool DecodeC2S_FrndSnTokenOnly(BitReader& r, uint32& token)
+    {
+        return r.ReadU32(token);
+    }
+
+    bool DecodeC2S_FrndSnCn(BitReader& r, uint32& token, std::string& username, std::vector<uint8>& passwordBlob)
+    {
+        if (!r.ReadU32(token) || !r.ReadString(username, 9, 0, 400))
+            return false;
+
+        uint64 pLen = 0;
+        if (!r.ReadBits(7, pLen) || pLen > 100)
+            return false;
+
+        passwordBlob.resize(static_cast<std::size_t>(pLen));
+        return pLen > 0 ? r.ReadBytes(passwordBlob.data(), static_cast<std::size_t>(pLen)) : r.AlignByte();
+    }
+
     bool DecodeC2S_PresUpdt(BitReader& r, uint32& handle, uint32& presenceId, PresenceFieldVal& val)
     {
         val = PresenceFieldVal{};
@@ -933,6 +985,10 @@ namespace BattleNet
             case PRESENCE_TYPE_BOOL: return r.ReadBool(val.BVal);
             case PRESENCE_TYPE_FOURCC: return r.ReadFourCC(val.FourCC);
             case PRESENCE_TYPE_STRING_LITERAL: return r.ReadString(val.SVal, 9, 0, 508);
+            case PRESENCE_TYPE_STRING_TABLE_ENTRY:
+            case PRESENCE_TYPE_IMAGE_TABLE_ENTRY:
+                // Stock 0x1f0c70: offset (+2) before tableId (+0)
+                return r.ReadU16(val.TableOffset) && r.ReadU16(val.TableId);
             case PRESENCE_TYPE_OPAQUE_DATA:
             {
                 uint64 n = 0;
@@ -945,7 +1001,11 @@ namespace BattleNet
             case PRESENCE_TYPE_TOON_FULL_NAME: return ReadToonFullName(r, val.ToonName);
             case PRESENCE_TYPE_ACCOUNT_NAME: return ReadAccountFullName(r, val.AccountName);
             case PRESENCE_TYPE_PROFILE_ADDRESS: return ReadProfileAddress(r, val.ProfileAddr);
+            case PRESENCE_TYPE_FIELDVAL_ACCOUNT_INFO:
+                return r.ReadU32(val.AccountInfoId) && r.ReadU8(val.AccountInfoRegion) && ReadAccountFullName(r, val.AccountName);
             case PRESENCE_TYPE_FIELDVAL_TOON_HANDLE: return ReadToonHandle(r, val.ToonId);
+            case PRESENCE_TYPE_FIELDVAL_GAME_ACCOUNT:
+                return r.ReadU8(val.GameAcctRegion) && r.ReadFourCC(val.GameAcctProgram) && r.ReadU32(val.GameAcctId);
             case PRESENCE_TYPE_FIELDVAL_ACCOUNT_ID:
             {
                 uint32 v = 0;
@@ -955,6 +1015,11 @@ namespace BattleNet
                 val.UVal = v;
                 return true;
             }
+            case PRESENCE_TYPE_FIELDVAL_ACHIEVEMENT:
+                return r.ReadU64(val.AchievementId) && r.ReadS32Biased(val.AchievementCompletion);
+            case PRESENCE_TYPE_FIELDVAL_MMQ:
+                return r.ReadU8(val.GameAcctRegion) && r.ReadFourCC(val.GameAcctProgram) &&
+                    r.ReadU32(val.GameAcctId) && r.ReadU16(val.MmqVersion);
             default: return false;
         }
     }
@@ -1031,7 +1096,8 @@ namespace BattleNet
         if (!r.ReadU8(code) || !r.ReadBool(hasNote))
             return false;
 
-        if (hasNote && !r.ReadString(note, 7, 0, 127))
+        // Battlenet::Support::ComplaintNote = BSN::String<0, 127> -> UTF-8 bytes 0..508 (9 bits)
+        if (hasNote && !r.ReadString(note, 9, 0, 508))
             return false;
 
         bool targetTag = false;
@@ -1042,8 +1108,43 @@ namespace BattleNet
         if (isPlayerTarget)
             return ReadPlayerTarget(r, target);
 
-        // MapHandle target (SC2-only, not used by WoW)
-        return false;
+        // Target choice 1 = S2Map::Handle { u32 m_id, u32 m_version }
+        uint32 mapId = 0;
+        uint32 mapVersion = 0;
+        return r.ReadU32(mapId) && r.ReadU32(mapVersion);
+    }
+
+    bool DecodeC2S_CachSvRq(BitReader& r, uint32& token, uint32& usageFourCC, uint32& regionFourCC)
+    {
+        return r.ReadU32(token) && r.ReadFourCC(usageFourCC) && r.ReadFourCC(regionFourCC);
+    }
+
+    bool DecodeC2S_CachCnRq(BitReader& r, uint32& token, std::array<uint8, 40>& handle)
+    {
+        return r.ReadU32(token) && r.ReadBytes(handle.data(), handle.size());
+    }
+
+    bool DecodeC2S_CachNews(BitReader& r, uint32& token, uint8& maxItems, bool& hasRefTime, int32& refTime,
+        uint8& direction, uint32& channelFourCC, uint32& itemNameFourCC)
+    {
+        uint64 rawMax = 0;
+        uint64 rawDir = 0;
+        refTime = 0;
+        if (!r.ReadU32(token) || !r.ReadBits(6, rawMax) || rawMax >= 50)
+            return false;
+
+        maxItems = static_cast<uint8>(rawMax + 1);
+        if (!r.ReadBool(hasRefTime))
+            return false;
+
+        if (hasRefTime && !r.ReadS32Biased(refTime))
+            return false;
+
+        if (!r.ReadBits(1, rawDir) || !r.ReadFourCC(channelFourCC) || !r.ReadFourCC(itemNameFourCC))
+            return false;
+
+        direction = static_cast<uint8>(rawDir);
+        return true;
     }
 
     // =========================================================================
@@ -1119,7 +1220,7 @@ namespace BattleNet
         w.WriteU8(accountRegion);
         w.WriteU64(accountFlags);
         w.WriteU8(gameAccountRegion);
-        w.WriteString(gameAccountName, 5, 1);
+        w.WriteString(gameAccountName, 5, 1, 32);
         w.WriteU64(gameAccountFlags);
         w.WriteU32(failedLogins);
         return w.TakeBuffer();
@@ -1184,7 +1285,7 @@ namespace BattleNet
         w.WriteBool(true); // choice 1 = Update
         w.WriteU8(realm.StateFlags);
         w.WriteBool(true); // hasPrivilegedData
-        w.WriteString(realm.Version, 5, 0);
+        w.WriteString(realm.Version, 5, 0, 23);
         w.WriteU32(realm.ConfigId);
         w.WriteU32(realm.IPv4HostOrder);
         w.WriteU16(realm.Port);
@@ -1193,7 +1294,7 @@ namespace BattleNet
         w.WriteFloat(realm.Population);
         w.WritePadding(27);
         w.WriteU8(realm.InfoFlags);
-        w.WriteString(realm.Name, 10, 0);
+        w.WriteString(realm.Name, 10, 0, 1020);
         return w.TakeBuffer();
     }
 
@@ -1421,6 +1522,44 @@ namespace BattleNet
         return w.TakeBuffer();
     }
 
+    std::vector<uint8> BuildS2C_FrndSnFr(uint32 token, uint16 errorCode)
+    {
+        BitWriter w(16);
+        WriteFrameHeader(w, CH_FRND, FRND_SNFR);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        w.WriteBits(0, 7); // count = 0
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_FrndSnCr(uint32 token, uint16 errorCode)
+    {
+        BitWriter w(12);
+        WriteFrameHeader(w, CH_FRND, FRND_SNCR);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_FrndSnDr(uint32 token, uint16 errorCode)
+    {
+        BitWriter w(12);
+        WriteFrameHeader(w, CH_FRND, FRND_SNDR);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_FrndScCr(uint32 token, uint16 errorCode, bool connected)
+    {
+        BitWriter w(12);
+        WriteFrameHeader(w, CH_FRND, FRND_SCCR);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        w.WriteBool(connected);
+        return w.TakeBuffer();
+    }
+
     std::vector<uint8> BuildS2C_PresSpecAllWoW()
     {
         BitWriter w(256);
@@ -1507,7 +1646,7 @@ namespace BattleNet
     {
         BitWriter w(128);
         WriteFrameHeader(w, CH_CHAT, CHAT_WHSP);
-        w.WriteString(message, 10, 0);
+        w.WriteString(message, 10, 0, 1020);
         WriteToonFullName(w, sender);
         return w.TakeBuffer();
     }
@@ -1612,8 +1751,43 @@ namespace BattleNet
         BitWriter w(128);
         WriteFrameHeader(w, CH_CHAT, CHAT_CMSG);
         w.WriteU32(senderMemberHandle);
-        w.WriteString(message, 10, 0);
+        w.WriteString(message, 10, 0, 1020);
         w.WriteBits(channelIndex & 7, 3);
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_CachSvRs(uint32 token, uint16 errorCode)
+    {
+        BitWriter w(16);
+        WriteFrameHeader(w, CH_CACH, CACH_SVRS);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        w.WriteBool(false); // hasAddress = false
+        w.WriteBool(false); // hasHost = false
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_CachCnRs(uint32 token, uint16 errorCode, std::array<uint8, 40> const& handle)
+    {
+        BitWriter w(64);
+        WriteFrameHeader(w, CH_CACH, CACH_CNRS);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        w.WriteBytes(handle.data(), handle.size());
+        w.WriteU64(0);     // totalBytes = 0
+        w.WriteBool(true); // isFinal = true
+        w.WriteBits(0, 11);
+        w.AlignByte();
+        return w.TakeBuffer();
+    }
+
+    std::vector<uint8> BuildS2C_CachNews(uint32 token, uint16 errorCode)
+    {
+        BitWriter w(16);
+        WriteFrameHeader(w, CH_CACH, CACH_NEWS);
+        w.WriteU32(token);
+        w.WriteU16(errorCode);
+        w.WriteBits(0, 6); // count = 0
         return w.TakeBuffer();
     }
 }
