@@ -27,6 +27,7 @@
 #include "Formulas.h"
 #include "GameEventMgr.h"
 #include "GameGraveyard.h"
+#include "GameObjectData.h"
 #include "GridNotifiersImpl.h"
 #include "GroupMgr.h"
 #include "MapMgr.h"
@@ -35,17 +36,21 @@
 #include "ObjectMgr.h"
 #include "Pet.h"
 #include "Player.h"
-#include "Realm.h"
+#include "PlayerMovementMgr.h"
 #include "RBAC.h"
+#include "Realm.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
+#include "SharedDefines.h"
 #include "SpellAuras.h"
 #include "TC9Sidecar.h"
 #include "Transport.h"
 #include "Util.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldStatePackets.h"
+#include <algorithm>
 
 namespace Acore
 {
@@ -245,6 +250,13 @@ Battleground::~Battleground()
         delete itr.second;
 }
 
+bool Battleground::isMaxLevel() const
+{
+    // NOTE: this only works when the BG is not a template but the real BG
+    auto maxPlayerLevel = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+    return GetMinLevel() <= maxPlayerLevel && maxPlayerLevel <= GetMaxLevel();
+}
+
 uint32 Battleground::GetMinPlayersPerTeam() const
 {
     uint32 lowLevelsOverride = GetLowLevelsMinPlayersOverride(GetBgTypeID());
@@ -304,7 +316,7 @@ void Battleground::Update(uint32 diff)
             {
                 if (GetStartTime() >= 46 * MINUTE * IN_MILLISECONDS) // pussywizard: 1min startup + 45min allowed duration
                 {
-                    EndBattleground(PVP_TEAM_NEUTRAL);
+                    EndBattleground(TEAM_NEUTRAL);
                     return;
                 }
             }
@@ -356,7 +368,7 @@ inline void Battleground::_CheckSafePositions(uint32 diff)
             if (pos.GetExactDistSq(startPos) > maxDist)
             {
                 LOG_DEBUG("bg.battleground", "BATTLEGROUND: Sending {} back to start location (map: {}) (possible exploit)", player->GetName(), GetMapId());
-                player->TeleportTo(GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
+                player->GetMovementMgr().TeleportTo(GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
             }
         }
     }
@@ -376,33 +388,47 @@ inline void Battleground::_ProcessResurrect(uint32 diff)
     {
         if (GetReviveQueueSize())
         {
-            for (std::map<ObjectGuid, GuidVector>::iterator itr = m_ReviveQueue.begin(); itr != m_ReviveQueue.end(); ++itr)
+            std::map<ObjectGuid, GuidVector> reviveQueue;
+            reviveQueue.swap(m_ReviveQueue);
+
+            for (auto const& [guideGuid, queue] : reviveQueue)
             {
                 Creature* sh = nullptr;
-                for (ObjectGuid const& guid : itr->second)
+                bool castVisual = false;
+                for (ObjectGuid const& guid : queue)
                 {
                     Player* player = ObjectAccessor::FindPlayer(guid);
-                    if (!player)
+                    if (!player || !player->IsInWorld())
                         continue;
 
-                    if (!sh && player->IsInWorld())
+                    if (!player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
                     {
-                        sh = player->GetMap()->GetCreature(itr->first);
-                        // only for visual effect
-                        if (sh)
-                            // Spirit Heal, effect 117
-                            sh->CastSpell(sh, SPELL_SPIRIT_HEAL, true);
+                        player->RemoveAurasDueToSpell(SPELL_WAITING_FOR_RESURRECT);
+                        continue;
+                    }
+
+                    if (!sh)
+                        sh = player->GetMap()->GetCreature(guideGuid);
+
+                    if (!sh || !sh->IsWithinDistInMap(player, AREA_SPIRIT_HEALER_RANGE))
+                    {
+                        player->RemoveAurasDueToSpell(SPELL_WAITING_FOR_RESURRECT);
+                        continue;
+                    }
+
+                    if (!castVisual)
+                    {
+                        // only for visual effect - Spirit Heal, effect 117
+                        sh->CastSpell(sh, SPELL_SPIRIT_HEAL, true);
+                        castVisual = true;
                     }
 
                     // Resurrection visual
                     player->CastSpell(player, SPELL_RESURRECTION_VISUAL, true);
                     m_ResurrectQueue.push_back(guid);
                 }
-
-                itr->second.clear();
             }
 
-            m_ReviveQueue.clear();
             m_LastResurrectTime = 0;
         }
         else
@@ -416,6 +442,13 @@ inline void Battleground::_ProcessResurrect(uint32 diff)
             Player* player = ObjectAccessor::FindPlayer(guid);
             if (!player)
                 continue;
+
+            if (!player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+            {
+                player->RemoveAurasDueToSpell(SPELL_WAITING_FOR_RESURRECT);
+                continue;
+            }
+
             player->ResurrectPlayer(1.0f);
             player->CastSpell(player, 6962, true);
             player->CastSpell(player, SPELL_SPIRIT_HEAL_MANA, true);
@@ -601,21 +634,19 @@ inline void Battleground::_ProcessJoin(uint32 diff)
 
                     player->RemoveAurasDueToSpell(SPELL_ARENA_PREPARATION);
                     player->ResetAllPowers();
-                    // remove auras with duration lower than 30s
-                    Unit::AuraApplicationMap& auraMap = player->GetAppliedAuras();
-                    for (Unit::AuraApplicationMap::iterator iter = auraMap.begin(); iter != auraMap.end();)
+                    // remove auras with duration lower than 30s, from the pet too
+                    auto isShortBuff = [](AuraApplication const* aurApp)
                     {
-                        AuraApplication* aurApp = iter->second;
-                        Aura* aura = aurApp->GetBase();
-                        if (!aura->IsPermanent()
-                                && aura->GetDuration() <= 30 * IN_MILLISECONDS
-                                && aurApp->IsPositive()
-                                // && (!aura->GetSpellInfo()->HasAttribute(SPELL_ATTR0_NO_IMMUNITIES)) Xinef: condition, ALL buffs should be removed
-                                && (!aura->HasEffectType(SPELL_AURA_MOD_INVISIBILITY)))
-                            player->RemoveAura(iter);
-                        else
-                            ++iter;
-                    }
+                        Aura const* aura = aurApp->GetBase();
+                        return !aura->IsPermanent()
+                            && aura->GetDuration() <= 30 * IN_MILLISECONDS
+                            && aurApp->IsPositive()
+                            && !aura->HasEffectType(SPELL_AURA_MOD_INVISIBILITY);
+                    };
+
+                    player->RemoveAppliedAuras(isShortBuff);
+                    if (Pet* pet = player->GetPet())
+                        pet->RemoveAppliedAuras(isShortBuff);
 
                     player->UpdateObjectVisibility(true);
                 }
@@ -635,7 +666,7 @@ inline void Battleground::_ProcessJoin(uint32 diff)
                             if (!t->FindMap() || t->FindMap() != GetBgMap())
                                 continue;
 
-                            p->SetSummonPoint(t->GetMapId(), t->GetPositionX(), t->GetPositionY(), t->GetPositionZ(), 15, true);
+                            p->GetMovementMgr().SetSummonPoint(t, 15, true);
 
                             WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
                             data << t->GetGUID();
@@ -814,7 +845,10 @@ void Battleground::UpdateWorldState(uint32 variable, uint32 value)
     WorldPackets::WorldState::UpdateWorldState worldstate;
     worldstate.VariableID = variable;
     worldstate.Value = value;
-    SendPacketToAll(worldstate.Write());
+
+    WorldPacket const* packet = worldstate.Write();
+    SendPacketToAll(packet);
+    SpectatorsSendPacket(*packet);
 }
 
 void Battleground::EndBattleground(PvPTeamId winnerTeamId)
@@ -829,6 +863,9 @@ void Battleground::EndBattleground(PvPTeamId winnerTeamId)
     RemoveFromBGFreeSlotQueue();
     SetStatus(STATUS_WAIT_LEAVE);
     SetWinner(winnerTeamId);
+
+    if (GetBgTypeID() == BATTLEGROUND_RB && sWorld->getIntConfig(CONFIG_BATTLEGROUND_RANDOM_CHECK_MAP_MIN_PLAYERS) == RANDOM_BG_CHECK_MAP_MIN_PLAYERS_DEMAND)
+        sBattlegroundMgr->RecordRandomBGDemand(GetBracketId(), std::min(GetPeakPlayersCountByTeam(TEAM_ALLIANCE), GetPeakPlayersCountByTeam(TEAM_HORDE)));
 
     if (winnerTeamId == PVP_TEAM_ALLIANCE)
     {
@@ -868,9 +905,6 @@ void Battleground::EndBattleground(PvPTeamId winnerTeamId)
 
     //we must set it this way, because end time is sent in packet!
     m_EndTime = TIME_TO_AUTOREMOVE;
-
-    WorldPacket pvpLogData;
-    BuildPvPLogDataPacket(pvpLogData);
 
     for (auto const& [playerGuid, player] : m_Players)
     {
@@ -952,7 +986,13 @@ void Battleground::EndBattleground(PvPTeamId winnerTeamId)
         player->CombatStopWithPets(true);
 
         BlockMovement(player);
+    }
 
+    WorldPacket pvpLogData;
+    BuildPvPLogDataPacket(pvpLogData);
+
+    for (auto const& [playerGuid, player] : m_Players)
+    {
         player->SendDirectMessage(&pvpLogData);
 
         if (isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_STORE_STATISTICS_ENABLE))
@@ -962,7 +1002,7 @@ void Battleground::EndBattleground(PvPTeamId winnerTeamId)
 
             stmt->SetData(0, battlegroundId);
             stmt->SetData(1, player->GetGUID().GetCounter());
-            stmt->SetData(2, bgTeamId == GetTeamId(winnerTeamId));
+            stmt->SetData(2, player->GetBgTeamId() == GetTeamId(winnerTeamId));
             stmt->SetData(3, score->second->GetKillingBlows());
             stmt->SetData(4, score->second->GetDeaths());
             stmt->SetData(5, score->second->GetHonorableKills());
@@ -1364,7 +1404,7 @@ bool Battleground::HasFreeSlots() const
     return false;
 }
 
-void Battleground::SpectatorsSendPacket(WorldPacket& data)
+void Battleground::SpectatorsSendPacket(WorldPacket const& data)
 {
     for (SpectatorList::const_iterator itr = m_Spectators.begin(); itr != m_Spectators.end(); ++itr)
         (*itr)->SendDirectMessage(&data);
@@ -1416,6 +1456,21 @@ bool Battleground::UpdatePlayerScore(Player* player, uint32 type, uint32 value, 
 
 void Battleground::AddPlayerToResurrectQueue(ObjectGuid npc_guid, ObjectGuid player_guid)
 {
+    if (std::find(m_ResurrectQueue.begin(), m_ResurrectQueue.end(), player_guid) != m_ResurrectQueue.end())
+        return;
+
+    for (auto& [guideGuid, queue] : m_ReviveQueue)
+    {
+        auto it = std::find(queue.begin(), queue.end(), player_guid);
+        if (it == queue.end())
+            continue;
+
+        if (guideGuid == npc_guid)
+            return;
+
+        queue.erase(it);
+    }
+
     m_ReviveQueue[npc_guid].push_back(player_guid);
 
     Player* player = ObjectAccessor::FindPlayer(player_guid);
@@ -1447,14 +1502,14 @@ void Battleground::RelocateDeadPlayers(ObjectGuid queueIndex)
         for (ObjectGuid const& guid : ghostList)
         {
             Player* player = ObjectAccessor::FindPlayer(guid);
-            if (!player)
+            if (!player || !player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
                 continue;
 
             if (!closestGrave)
                 closestGrave = GetClosestGraveyard(player);
 
             if (closestGrave)
-                player->TeleportTo(GetMapId(), closestGrave->x, closestGrave->y, closestGrave->z, player->GetOrientation());
+                player->GetMovementMgr().TeleportTo(GetMapId(), closestGrave->x, closestGrave->y, closestGrave->z, player->GetOrientation());
         }
 
         ghostList.clear();
@@ -1569,7 +1624,14 @@ void Battleground::SpawnBGObject(uint32 type, uint32 respawntime, uint32 forceRe
         if (GameObject* obj = map->GetGameObject(BgObjects[type]))
         {
             if (respawntime)
+            {
                 obj->SetLootState(GO_JUST_DEACTIVATED);
+
+                // Sent before AddToMap hides the object from the players, GameObject::Update is too late
+                if (GameObjectTemplateAddon const* addon = obj->GetTemplateAddon())
+                    if (addon->flags & GO_FLAG_NODESPAWN)
+                        obj->SendObjectDeSpawnAnim(obj->GetGUID());
+            }
             else if (obj->getLootState() == GO_JUST_DEACTIVATED)
                 // Change state from GO_JUST_DEACTIVATED to GO_READY in case battleground is starting again
                 obj->SetLootState(GO_READY);

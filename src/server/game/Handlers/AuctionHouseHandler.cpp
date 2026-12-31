@@ -19,16 +19,31 @@
 #include "AuctionHouseSearcher.h"
 #include "Chat.h"
 #include "GameTime.h"
+#include "Item.h"
 #include "Language.h"
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+
+namespace
+{
+    void SendEmptyAuctionListResult(WorldSession* session)
+    {
+        WorldPacket data(SMSG_AUCTION_LIST_RESULT, 4 + 4 + 4);
+        data << uint32(0);
+        data << uint32(0);
+        data << uint32(AUCTION_SEARCH_DELAY);
+        session->SendPacket(&data);
+    }
+}
 
 //void called when player click on auctioneer npc
 void WorldSession::HandleAuctionHelloOpcode(WorldPacket& recvData)
@@ -74,19 +89,37 @@ void WorldSession::SendAuctionHello(ObjectGuid guid, Creature* unit)
 }
 
 //call this method when player bids, creates, or deletes auction
-void WorldSession::SendAuctionCommandResult(uint32 auctionId, uint32 Action, uint32 ErrorCode, uint32 bidError)
+void WorldSession::SendAuctionCommandResult(AuctionEntry const* auction, uint32 action, uint32 errorCode, uint32 bagResult /*= 0*/)
 {
-    WorldPacket data(SMSG_AUCTION_COMMAND_RESULT, 16);
-    data << auctionId;
-    data << Action;
-    data << ErrorCode;
-    if (!ErrorCode && Action)
-        data << bidError;                                   //when bid, then send 0, once...
+    WorldPacket data(SMSG_AUCTION_COMMAND_RESULT, 4 + 4 + 4 + 8 + 4 + 4);
+    data << uint32(auction ? auction->Id : 0);
+    data << uint32(action);
+    data << uint32(errorCode);
+
+    switch (errorCode)
+    {
+        case ERR_AUCTION_OK:
+            if (action == AUCTION_PLACE_BID)
+                data << uint32(auction->bid ? auction->GetAuctionOutBid() : 0);
+            break;
+        case ERR_AUCTION_INVENTORY:
+            data << uint32(bagResult);
+            break;
+        case ERR_AUCTION_HIGHER_BID:
+            data << auction->bidder;
+            data << uint32(auction->bid);
+            data << uint32(auction->bid ? auction->GetAuctionOutBid() : 0);
+            break;
+        default:
+            break;
+    }
+
     SendPacket(&data);
 }
 
 //this function sends notification, if bidder is online
-void WorldSession::SendAuctionBidderNotification(uint32 location, uint32 auctionId, ObjectGuid bidder, uint32 bidSum, uint32 diff, uint32 item_template)
+void WorldSession::SendAuctionBidderNotification(uint32 location, uint32 auctionId, ObjectGuid bidder, uint32 bidSum,
+    uint32 diff, uint32 item_template, int32 randomPropertyId /*= 0*/)
 {
     WorldPacket data(SMSG_AUCTION_BIDDER_NOTIFICATION, (8 * 4));
     data << uint32(location);
@@ -95,21 +128,29 @@ void WorldSession::SendAuctionBidderNotification(uint32 location, uint32 auction
     data << uint32(bidSum);
     data << uint32(diff);
     data << uint32(item_template);
-    data << uint32(0);
+    data << int32(randomPropertyId);
     SendPacket(&data);
 }
 
-//this void causes on client to display: "Your auction sold"
-void WorldSession::SendAuctionOwnerNotification(AuctionEntry* auction)
+// Without a bidder the client says that the auction was sold or has expired, with one it updates the Auctions tab
+void WorldSession::SendAuctionOwnerNotification(AuctionEntry* auction, bool isLiveBid /*= false*/)
 {
+    Item const* item = sAuctionMgr->GetAItem(auction->item_guid);
+    int32 const randomPropertyId = item ? item->GetItemRandomPropertyId() : 0;
+    uint32 const minIncrement = isLiveBid ? auction->GetAuctionOutBid() : 0;
+    ObjectGuid const bidder = isLiveBid ? auction->bidder : ObjectGuid::Empty;
+    float const mailDelay = (!isLiveBid && auction->bid)
+        ? float(sWorld->getIntConfig(CONFIG_MAIL_DELIVERY_DELAY))
+        : 0.0f;
+
     WorldPacket data(SMSG_AUCTION_OWNER_NOTIFICATION, (8 * 4));
     data << uint32(auction->Id);
     data << uint32(auction->bid);
-    data << uint32(0);                                      //unk
-    data << uint64(0);                                      //unk (bidder guid?)
+    data << uint32(minIncrement);
+    data << bidder;
     data << uint32(auction->item_template);
-    data << uint32(0);                                      //unk
-    data << float(0);                                       //unk (time?)
+    data << int32(randomPropertyId);
+    data << float(mailDelay);
     SendPacket(&data);
 }
 
@@ -127,14 +168,14 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
 
     if (itemsCount > MAX_AUCTION_ITEMS)
     {
-        SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+        SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
         recvData.rfinish();
         return;
     }
 
     if (sWorld->getBoolConfig(CONFIG_TRIAL_RESTRICTION_AUCTION) && IsTrialAccount())
     {
-        SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_RESTRICTED_ACCOUNT);
+        SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_RESTRICTED_ACCOUNT);
         recvData.rfinish();
         return;
     }
@@ -162,7 +203,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
     {
         LOG_DEBUG("network", "WORLD: HandleAuctionSellItem - Player {} ({}) attempted to sell item with higher price than max gold amount.",
             _player->GetName(), _player->GetGUID().ToString());
-        SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+        SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
         return;
     }
 
@@ -204,20 +245,34 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
     {
         Item* item = _player->GetItemByGuid(itemGUIDs[i]);
 
-        if (!item)
+        if (!item || (_player->IsBankPos(item->GetPos()) && !CanUseBank()))
         {
-            SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_ITEM_NOT_FOUND);
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_ITEM_NOT_FOUND);
             return;
         }
 
         if (itemEntry == 0)
             itemEntry = item->GetTemplate()->ItemId;
 
-        if (sAuctionMgr->GetAItem(item->GetGUID()) || !item->CanBeTraded() || item->IsNotEmptyBag() ||
-                item->GetTemplate()->HasFlag(ITEM_FLAG_CONJURED) || item->GetUInt32Value(ITEM_FIELD_DURATION) ||
-                item->GetCount() < count[i] || itemEntry != item->GetTemplate()->ItemId)
+        if (sAuctionMgr->GetAItem(item->GetGUID()) || itemEntry != item->GetTemplate()->ItemId)
         {
-            SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+            return;
+        }
+
+        // the client checks these too: tell it why with an inventory error it can show
+        InventoryResult bagResult = EQUIP_ERR_OK;
+        if (item->IsNotEmptyBag()) // before CanBeTraded, which refuses non-empty bags too
+            bagResult = EQUIP_ERR_CAN_ONLY_DO_WITH_EMPTY_BAGS;
+        else if (!item->CanBeTraded() || item->GetTemplate()->HasFlag(ITEM_FLAG_CONJURED) ||
+                 item->GetUInt32Value(ITEM_FIELD_DURATION))
+            bagResult = EQUIP_ERR_CANNOT_TRADE_THAT;
+        else if (item->GetCount() < count[i])
+            bagResult = EQUIP_ERR_TRIED_TO_SPLIT_MORE_THAN_COUNT;
+
+        if (bagResult != EQUIP_ERR_OK)
+        {
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_INVENTORY, bagResult);
             return;
         }
 
@@ -227,7 +282,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
 
     if (!finalCount)
     {
-        SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+        SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
         return;
     }
 
@@ -238,7 +293,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
         {
             if (itemGUIDs[i] == itemGUIDs[j])
             {
-                SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+                SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
                 return;
             }
         }
@@ -250,7 +305,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
 
         if (item->GetMaxStackCount() < finalCount)
         {
-            SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
             return;
         }
     }
@@ -259,13 +314,13 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
     {
         Item* item = items[i];
 
-        uint32 auctionTime = uint32(etime * sWorld->getRate(RATE_AUCTION_TIME));
+        uint32 auctionTime = uint32(etime * sWorld->getFloatConfig(RATE_AUCTION_TIME));
         AuctionHouseObject* auctionHouse = sAuctionMgr->GetAuctionsMap(creature->GetFaction());
 
         uint32 deposit = sAuctionMgr->GetAuctionDeposit(auctionHouseEntry, etime, item, finalCount);
         if (!_player->HasEnoughMoney(deposit))
         {
-            SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_NOT_ENOUGHT_MONEY);
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_NOT_ENOUGHT_MONEY);
             return;
         }
 
@@ -327,7 +382,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
             _player->SaveInventoryAndGoldToDB(trans);
             CharacterDatabase.CommitTransaction(trans);
 
-            SendAuctionCommandResult(AH->Id, AUCTION_SELL_ITEM, ERR_AUCTION_OK);
+            SendAuctionCommandResult(AH, AUCTION_SELL_ITEM, ERR_AUCTION_OK);
 
             if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
             {
@@ -350,7 +405,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
             if (!newItem)
             {
                 LOG_ERROR("network.opcode", "CMSG_AUCTION_SELL_ITEM: Could not create clone of item {}", item->GetEntry());
-                SendAuctionCommandResult(0, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+                SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
                 return;
             }
 
@@ -401,7 +456,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
             _player->SaveInventoryAndGoldToDB(trans);
             CharacterDatabase.CommitTransaction(trans);
 
-            SendAuctionCommandResult(AH->Id, AUCTION_SELL_ITEM, ERR_AUCTION_OK);
+            SendAuctionCommandResult(AH, AUCTION_SELL_ITEM, ERR_AUCTION_OK);
 
             if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
             {
@@ -435,7 +490,7 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
 
     if (sWorld->getBoolConfig(CONFIG_TRIAL_RESTRICTION_AUCTION) && IsTrialAccount())
     {
-        SendAuctionCommandResult(0, AUCTION_PLACE_BID, ERR_AUCTION_RESTRICTED_ACCOUNT);
+        SendAuctionCommandResult(nullptr, AUCTION_PLACE_BID, ERR_AUCTION_RESTRICTED_ACCOUNT);
         return;
     }
 
@@ -457,21 +512,21 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
 
     if (!sScriptMgr->OnPlayerCanPlaceAuctionBid(player, auction))
     {
-        SendAuctionCommandResult(0, AUCTION_PLACE_BID, ERR_AUCTION_RESTRICTED_ACCOUNT);
+        SendAuctionCommandResult(nullptr, AUCTION_PLACE_BID, ERR_AUCTION_RESTRICTED_ACCOUNT);
         return;
     }
 
     if (!auction)
     {
         // auction was cancelled or already bought by someone else
-        SendAuctionCommandResult(0, AUCTION_PLACE_BID, ERR_AUCTION_ITEM_NOT_FOUND);
+        SendAuctionCommandResult(nullptr, AUCTION_PLACE_BID, ERR_AUCTION_ITEM_NOT_FOUND);
         return;
     }
 
     if (auction->owner == player->GetGUID())
     {
         //you cannot bid your own auction:
-        SendAuctionCommandResult(0, AUCTION_PLACE_BID, ERR_AUCTION_BID_OWN);
+        SendAuctionCommandResult(nullptr, AUCTION_PLACE_BID, ERR_AUCTION_BID_OWN);
         return;
     }
 
@@ -480,26 +535,36 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
     if (!auction_owner && sCharacterCache->GetCharacterAccountIdByGuid(auction->owner) == GetAccountId())
     {
         //you cannot bid your another character auction:
-        SendAuctionCommandResult(0, AUCTION_PLACE_BID, ERR_AUCTION_BID_OWN);
+        SendAuctionCommandResult(nullptr, AUCTION_PLACE_BID, ERR_AUCTION_BID_OWN);
         return;
     }
 
     // cheating
-    if (price <= auction->bid || price < auction->startbid)
+    if (price < auction->startbid || price > MAX_MONEY_AMOUNT)
         return;
+
+    // the client checks these two too, but its auction list can be out of date
+    if (price <= auction->bid)
+    {
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_HIGHER_BID);
+        return;
+    }
 
     // price too low for next bid if not buyout
     if ((price < auction->buyout || auction->buyout == 0) &&
             price < auction->bid + AuctionEntry::CalculateAuctionOutBid(auction->bid))
     {
-        //auction has already higher bid, client tests it!
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_BID_INCREMENT);
         return;
     }
 
-    if (!player->HasEnoughMoney(price))
+    // what the bid takes from the player: the buyout caps it, and the current high bidder pays only the difference
+    uint32 total = (auction->buyout && price >= auction->buyout) ? auction->buyout : price;
+    uint32 cost = auction->bidder == player->GetGUID() ? total - auction->bid : total;
+    if (!player->HasEnoughMoney(cost))
     {
-        //you don't have enought money!, client tests!
-        //SendAuctionCommandResult(auction->auctionId, AUCTION_PLACE_BID, ???);
+        // the client checks this too
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_NOT_ENOUGHT_MONEY);
         return;
     }
 
@@ -526,6 +591,9 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
 
         sAuctionMgr->GetAuctionHouseSearcher()->UpdateBid(auction);
 
+        if (auction_owner)
+            auction_owner->GetSession()->SendAuctionOwnerNotification(auction, true);
+
         GetPlayer()->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_AUCTION_BID, price);
 
         CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_AUCTION_BID);
@@ -534,7 +602,7 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
         stmt->SetData(2, auction->Id);
         trans->Append(stmt);
 
-        SendAuctionCommandResult(auction->Id, AUCTION_PLACE_BID, ERR_AUCTION_OK, 0);
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_OK);
 
         if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
         {
@@ -568,7 +636,7 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
         sAuctionMgr->SendAuctionWonMail(auction, trans);
         sScriptMgr->OnAuctionSuccessful(auctionHouse, auction);
 
-        SendAuctionCommandResult(auction->Id, AUCTION_PLACE_BID, ERR_AUCTION_OK);
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_OK);
 
         if (HasPermission(rbac::RBAC_PERM_LOG_GM_TRADE))
         {
@@ -600,7 +668,7 @@ void WorldSession::HandleAuctionRemoveItem(WorldPacket& recvData)
 
     if (sWorld->getBoolConfig(CONFIG_TRIAL_RESTRICTION_AUCTION) && IsTrialAccount())
     {
-        SendAuctionCommandResult(0, AUCTION_CANCEL, ERR_AUCTION_RESTRICTED_ACCOUNT);
+        SendAuctionCommandResult(nullptr, AUCTION_CANCEL, ERR_AUCTION_RESTRICTED_ACCOUNT);
         return;
     }
 
@@ -630,8 +698,11 @@ void WorldSession::HandleAuctionRemoveItem(WorldPacket& recvData)
         if (auction->bidder)                        // If we have a bidder, we have to send him the money he paid
         {
             uint32 auctionCut = auction->GetAuctionCut();
-            if (!player->HasEnoughMoney(auctionCut))          //player doesn't have enough money, maybe message needed
+            if (!player->HasEnoughMoney(auctionCut))
+            {
+                SendAuctionCommandResult(auction, AUCTION_CANCEL, ERR_AUCTION_NOT_ENOUGHT_MONEY);
                 return;
+            }
             //some auctionBidderNotification would be needed, but don't know that parts..
             sAuctionMgr->SendAuctionCancelledToBidderMail(auction, trans);
             player->ModifyMoney(-int32(auctionCut));
@@ -644,14 +715,14 @@ void WorldSession::HandleAuctionRemoveItem(WorldPacket& recvData)
     }
     else
     {
-        SendAuctionCommandResult(0, AUCTION_CANCEL, ERR_AUCTION_DATABASE_ERROR);
+        SendAuctionCommandResult(nullptr, AUCTION_CANCEL, ERR_AUCTION_DATABASE_ERROR);
         //this code isn't possible ... maybe there should be assert
         LOG_ERROR("network.opcode", "CHEATER : {}, he tried to cancel auction (id: {}) of another player, or auction is nullptr", player->GetGUID().ToString(), auctionId);
         return;
     }
 
     //inform player, that auction is removed
-    SendAuctionCommandResult(auction->Id, AUCTION_CANCEL, ERR_AUCTION_OK);
+    SendAuctionCommandResult(auction, AUCTION_CANCEL, ERR_AUCTION_OK);
 
     LOG_INFO("entities.player.auctionhouse", "AuctionHouse: Account: {} (IP: {}), Player [{}] (GUID: {}) cancelled auction #{}: Item (Entry: {}) x{}, Buyout: {} copper",
         GetAccountId(), GetRemoteAddress(), player->GetName(), player->GetGUID().GetCounter(),
@@ -703,6 +774,14 @@ void WorldSession::HandleAuctionListBidderItems(WorldPacket& recvData)
     if (!ahEntry)
         return;
 
+    AuctionHouseSearcher* searcher = sAuctionMgr->GetAuctionHouseSearcher();
+    ObjectGuid const playerGuid = GetPlayer()->GetGUID();
+    if (!searcher->HasInFlightCapacity(playerGuid, AuctionSearcherRequest::Type::BIDDER_LIST))
+    {
+        recvData.rfinish();
+        return;
+    }
+
     AuctionHouseFaction auctionHouseFaction = AuctionHouseMgr::GetAuctionHouseFactionFromHouseId(AuctionHouseId(ahEntry->houseId));
 
     // Client sends this list, which I'm honestly not entirely sure why?
@@ -716,7 +795,7 @@ void WorldSession::HandleAuctionListBidderItems(WorldPacket& recvData)
         auctionIds.push_back(outbiddedAuctionId);
     }
 
-    sAuctionMgr->GetAuctionHouseSearcher()->QueueSearchRequest(new AuctionSearchBidderListRequest(auctionHouseFaction, std::move(auctionIds), GetPlayer()->GetGUID()));
+    searcher->QueueSearchRequest(new AuctionSearchBidderListRequest(auctionHouseFaction, std::move(auctionIds), playerGuid));
 }
 
 //this void sends player info about his auctions
@@ -740,9 +819,14 @@ void WorldSession::HandleAuctionListOwnerItems(WorldPacket& recvData)
     if (!ahEntry)
         return;
 
+    AuctionHouseSearcher* searcher = sAuctionMgr->GetAuctionHouseSearcher();
+    ObjectGuid const playerGuid = GetPlayer()->GetGUID();
+    if (!searcher->HasInFlightCapacity(playerGuid, AuctionSearcherRequest::Type::OWNER_LIST))
+        return;
+
     AuctionHouseFaction auctionHouseFaction = AuctionHouseMgr::GetAuctionHouseFactionFromHouseId(AuctionHouseId(ahEntry->houseId));
 
-    sAuctionMgr->GetAuctionHouseSearcher()->QueueSearchRequest(new AuctionSearchOwnerListRequest(auctionHouseFaction, GetPlayer()->GetGUID()));
+    searcher->QueueSearchRequest(new AuctionSearchOwnerListRequest(auctionHouseFaction, playerGuid));
 }
 
 //this void is called when player clicks on search button
@@ -803,6 +887,17 @@ void WorldSession::HandleAuctionListItems(WorldPacket& recvData)
     if (!ahEntry)
         return;
 
+    AuctionHouseSearcher* searcher = sAuctionMgr->GetAuctionHouseSearcher();
+    ObjectGuid const playerGuid = GetPlayer()->GetGUID();
+    if (!searcher->HasInFlightCapacity(playerGuid, AuctionSearcherRequest::Type::LIST))
+        return;
+
+    if (getAll && !searcher->TryBeginGetAllQuery(playerGuid))
+    {
+        SendEmptyAuctionListResult(this);
+        return;
+    }
+
     AuctionHouseFaction auctionHouseFaction = AuctionHouseMgr::GetAuctionHouseFactionFromHouseId(AuctionHouseId(ahEntry->houseId));
 
     AuctionHouseSearchInfo ahSearchInfo;
@@ -819,7 +914,7 @@ void WorldSession::HandleAuctionListItems(WorldPacket& recvData)
     ahSearchInfo.sorting = std::move(sortOrder);
 
     AuctionHousePlayerInfo ahPlayerInfo;
-    ahPlayerInfo.playerGuid = GetPlayer()->GetGUID();
+    ahPlayerInfo.playerGuid = playerGuid;
     ahPlayerInfo.faction = GetPlayer()->GetFaction();
     ahPlayerInfo.loc_idx = GetPlayer()->GetSession()->GetSessionDbLocaleIndex();
     ahPlayerInfo.locdbc_idx = GetPlayer()->GetSession()->GetSessionDbcLocale();
@@ -829,6 +924,7 @@ void WorldSession::HandleAuctionListItems(WorldPacket& recvData)
         usablePlayerInfo.classMask = GetPlayer()->getClassMask();
         usablePlayerInfo.raceMask = GetPlayer()->getRaceMask();
         usablePlayerInfo.level = GetPlayer()->GetLevel();
+        usablePlayerInfo.teamId = GetPlayer()->GetTeamId(true);
 
         SkillStatusMap const& skillMap = GetPlayer()->GetSkillStatusMap();
         for (auto const& pair : skillMap)
@@ -840,10 +936,16 @@ void WorldSession::HandleAuctionListItems(WorldPacket& recvData)
             if (pair.second->State != PLAYERSPELL_REMOVED && pair.second->IsInSpec(GetPlayer()->GetActiveSpec()))
                 usablePlayerInfo.spells.insert(pair.first);
         }
+
+        FactionStateList const& factionStates = GetPlayer()->GetReputationMgr().GetStateList();
+        usablePlayerInfo.reputations.reserve(factionStates.size());
+        for (auto const& pair : factionStates)
+            usablePlayerInfo.reputations.emplace(pair.second.ID, GetPlayer()->GetReputationRank(pair.second.ID));
+
         ahPlayerInfo.usablePlayerInfo = std::move(usablePlayerInfo);
     }
 
-    sAuctionMgr->GetAuctionHouseSearcher()->QueueSearchRequest(new AuctionSearchListRequest(auctionHouseFaction, std::move(ahSearchInfo), std::move(ahPlayerInfo)));
+    searcher->QueueSearchRequest(new AuctionSearchListRequest(auctionHouseFaction, std::move(ahSearchInfo), std::move(ahPlayerInfo)));
 }
 
 void WorldSession::HandleAuctionListPendingSales(WorldPacket& recvData)

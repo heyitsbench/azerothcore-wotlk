@@ -27,8 +27,10 @@
 #include "MapReference.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
+#include "UpdateData.h"
 #include "Vehicle.h"
 #include "WorldModel.h"
 #include <chrono>
@@ -383,7 +385,7 @@ void MotionTransport::RemovePassenger(WorldObject* passenger, bool withAll)
         if (Player* plr = passenger->ToPlayer())
         {
             sScriptMgr->OnRemovePassenger(ToTransport(), plr);
-            plr->SetFallInformation(GameTime::GetGameTime().count(), plr->GetPositionZ());
+            plr->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), plr->GetPositionZ());
         }
 
         if (withAll)
@@ -630,7 +632,8 @@ bool MotionTransport::TeleportTransport(uint32 newMapid, float x, float y, float
                 (*itr)->m_movementInfo.transport.pos.GetPosition(destX, destY, destZ, destO);
                 TransportBase::CalculatePassengerPosition(destX, destY, destZ, &destO, x, y, z, o);
 
-                (*itr)->ToUnit()->NearTeleportTo(destX, destY, destZ, destO);
+                // the transport has not moved yet: the offsets the passengers already have are the right ones
+                (*itr)->ToUnit()->NearTeleportTo(destX, destY, destZ, destO, false, false, false, false, true);
             }
         }
 
@@ -699,11 +702,11 @@ void MotionTransport::DelayedTeleportTransport()
                                 {
                                     passenger->ExitVehicle();
                                     AddPassenger(passenger, true);
-                                    if (!passenger->TeleportTo(newMapId, destX, destY, destZ, destO, TELE_TO_NOT_LEAVE_TRANSPORT))
+                                    if (!passenger->GetMovementMgr().TeleportTo(newMapId, destX, destY, destZ, destO, TELE_TO_NOT_LEAVE_TRANSPORT))
                                         _passengers.erase(passenger);
                                 }
 
-                    if (!player->TeleportTo(newMapId, destX, destY, destZ, destO, TELE_TO_NOT_LEAVE_TRANSPORT))
+                    if (!player->GetMovementMgr().TeleportTo(newMapId, destX, destY, destZ, destO, TELE_TO_NOT_LEAVE_TRANSPORT))
                         _passengers.erase(obj);
                 }
                 break;
@@ -779,7 +782,7 @@ void MotionTransport::DoEventIfAny(KeyFrame const& node, bool departure)
     if (uint32 eventid = departure ? node.Node->departureEventID : node.Node->arrivalEventID)
     {
         //LOG_DEBUG("maps.script", "Taxi {} event {} of node {} of {} path", departure ? "departure" : "arrival", eventid, node.Node->index, GetName());
-        GetMap()->ScriptsStart(sEventScripts, eventid, this, this);
+        GetMap()->TriggerEvent(eventid, this, this);
         EventInform(eventid);
     }
 }
@@ -1016,6 +1019,10 @@ void StaticTransport::Update(uint32 diff)
     }
 
     RelocateToProgress(GetPathProgress());
+
+    // The parked checks above return early, so landing on the stop here means it was reached this tick
+    if (GetPauseTime() && AI() && GetPathProgress() == (GetGoState() == GO_STATE_READY ? 0 : GetPauseTime()))
+        AI()->JustReachedStopPoint();
 }
 
 void StaticTransport::RelocateToProgress(uint32 progress)
@@ -1105,7 +1112,7 @@ void StaticTransport::UpdatePassengerPositions()
                 if (passenger->IsInWorld())
                 {
                     GetMap()->PlayerRelocation(passenger->ToPlayer(), x, y, z, o);
-                    passenger->ToPlayer()->SetFallInformation(GameTime::GetGameTime().count(), z);
+                    passenger->ToPlayer()->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), z);
                 }
                 break;
             case TYPEID_GAMEOBJECT:
@@ -1151,7 +1158,7 @@ void StaticTransport::RemovePassenger(WorldObject* passenger, bool withAll)
         if (Player* plr = passenger->ToPlayer())
         {
             sScriptMgr->OnRemovePassenger(ToTransport(), plr);
-            plr->SetFallInformation(GameTime::GetGameTime().count(), plr->GetPositionZ());
+            plr->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), plr->GetPositionZ());
         }
 
         if (withAll)

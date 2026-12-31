@@ -3,12 +3,25 @@ on:
   push:
     branches:
       - 'master'
+    # Skip when every changed file is docs or non-build GitHub config. A
+    # filtered-out workflow never starts, so it can't cancel an in-progress
+    # run for the same ref either.
+    paths-ignore:
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
+      - '.github/labeler.yml'
   pull_request:
     types:
       - opened
       - reopened
       - synchronize
       - ready_for_review
+    paths-ignore:
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
+      - '.github/labeler.yml'
   workflow_dispatch:
     inputs:
       scope:
@@ -39,6 +52,7 @@ jobs:
   build-e2e:
     name: ubuntu-24.04-clang-18-nopch
     runs-on: ubuntu-24.04
+    timeout-minutes: 260
     if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v7
@@ -47,6 +61,8 @@ jobs:
           CC: clang-18
           CXX: clang++-18
           pch: false
+          # The clang-18 pch build runs the unit tests
+          testing: false
       - name: Upload server binaries for e2e
         uses: actions/upload-artifact@v4
         with:
@@ -67,11 +83,15 @@ jobs:
             compiler:
               CC: gcc-15
               CXX: g++-15
+            # The only gcc build of the unit tests, too slow to run on PRs
+            testing: true
           - os: ubuntu-26.04
             compiler:
               CC: clang-21
               CXX: clang++-21
+            testing: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 230
     name: ${{ matrix.os }}-${{ matrix.compiler.CC }}-nopch
     if: github.repository == 'azerothcore/azerothcore-wotlk' && !github.event.pull_request.draft
     steps:
@@ -81,6 +101,7 @@ jobs:
           CC: ${{ matrix.compiler.CC }}
           CXX: ${{ matrix.compiler.CXX }}
           pch: false
+          testing: ${{ matrix.testing && github.event_name != 'pull_request' }}
 
   e2e:
     name: e2e ${{ inputs.scope || 'full' }}
@@ -100,3 +121,8 @@ jobs:
     with:
       scope: ${{ inputs.scope || 'full' }}
       artifact_run_id: ${{ github.run_id }}
+
+  tools:
+    needs: build-e2e
+    if: github.repository == 'azerothcore/azerothcore-wotlk' && github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/tools_build.yml

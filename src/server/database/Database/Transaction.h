@@ -49,13 +49,21 @@ public:
     }
 
     [[nodiscard]] std::size_t GetSize() const { return m_queries.size(); }
+    [[nodiscard]] std::vector<SQLElementData> const& GetQueriesForTest() const { return m_queries; }
+
+    // Registers a thread-safe callback invoked only after the transaction commits.
+    // Callbacks run on the committing thread (a DB worker thread for async commits),
+    // so they must not capture raw gameplay object pointers.
+    void AddAfterCommit(std::function<void()> callback);
 
 protected:
     void AppendPreparedStatement(PreparedStatementBase* statement);
+    void NotifyCommitted();
     void Cleanup();
     std::vector<SQLElementData> m_queries;
 
 private:
+    std::vector<std::function<void()>> _afterCommitCallbacks;
     bool _cleanedUp{false};
 };
 
@@ -84,9 +92,13 @@ public:
     TransactionTask(std::shared_ptr<TransactionBase> trans) : m_trans(std::move(trans)) { }
     ~TransactionTask() override = default;
 
+    [[nodiscard]] TransactionBase const* GetTransactionForTest() const { return m_trans.get(); }
+
 protected:
     bool Execute() override;
-    int TryExecute();
+    bool ExecuteWithDeadlockRetry();
+    virtual int TryExecute();
+    void NotifyCommitted();
     void CleanupOnFailure();
 
     std::shared_ptr<TransactionBase> m_trans;

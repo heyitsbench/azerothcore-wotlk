@@ -16,16 +16,18 @@
  */
 
 #include "ArenaTeam.h"
-#include "ArenaTeamMgr.h"
 #include "ArenaSeasonMgr.h"
+#include "ArenaTeamMgr.h"
 #include "BattlegroundMgr.h"
 #include "CharacterCache.h"
 #include "Group.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
@@ -355,8 +357,10 @@ void ArenaTeam::DelMember(ObjectGuid guid, bool cleanDb)
                         if (!ginfo.IsInvitedToBGInstanceGUID)
                         {
                             WorldPacket data;
+                            uint32 queueSlot = playerMember->GetBattlegroundQueueIndex(bgQueue);
                             playerMember->RemoveBattlegroundQueueId(bgQueue);
-                            sBattlegroundMgr->BuildBattlegroundStatusPacket(&data, nullptr, playerMember->GetBattlegroundQueueIndex(bgQueue), STATUS_NONE, 0, 0, 0, TEAM_NEUTRAL);
+                            sBattlegroundMgr->BuildBattlegroundStatusPacket(&data, nullptr, queueSlot, STATUS_NONE,
+                                0, 0, 0, TEAM_NEUTRAL);
                             queue.RemovePlayer(playerMember->GetGUID(), true);
                             playerMember->SendDirectMessage(&data);
                         }
@@ -394,15 +398,13 @@ void ArenaTeam::DelMember(ObjectGuid guid, bool cleanDb)
 
 void ArenaTeam::Disband(WorldSession* session)
 {
+    // Broadcast update
+    if (session)
+        BroadcastEvent(ERR_ARENA_TEAM_DISBANDED_S, ObjectGuid::Empty, 2, session->GetPlayerName(), GetName(), "");
+
     // Remove all members from arena team
     while (!Members.empty())
         DelMember(Members.front().Guid, false);
-
-    // Broadcast update
-    if (session)
-    {
-        BroadcastEvent(ERR_ARENA_TEAM_DISBANDED_S, ObjectGuid::Empty, 2, session->GetPlayerName(), GetName(), "");
-    }
 
     // Update database
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
@@ -467,7 +469,7 @@ void ArenaTeam::Roster(WorldSession* session)
         sCharacterCache->GetCharacterNameByGuid(itr->Guid, tempName);
         data << tempName;                                  // member name
         data << uint32((itr->Guid == GetCaptain() ? 0 : 1));// captain flag 0 captain 1 member
-        data << uint8((player ? player->GetLevel() : 0));           // unknown, level?
+        data << uint8(player ? player->GetLevel() : sCharacterCache->GetCharacterLevelByGuid(itr->Guid));
         data << uint8(itr->Class);                         // class
         data << uint32(itr->WeekGames);                    // played this week
         data << uint32(itr->WeekWins);                     // wins this week
@@ -612,17 +614,25 @@ void ArenaTeam::BroadcastEvent(ArenaTeamEvents event, ObjectGuid guid, uint8 str
 
 void ArenaTeam::MassInviteToEvent(WorldSession* session)
 {
-    WorldPacket data(SMSG_CALENDAR_ARENA_TEAM, (Members.size() - 1) * (4 + 8 + 1));
-    data << uint32(Members.size() - 1);
+    uint32 count = 0;
+
+    WorldPacket data(SMSG_CALENDAR_ARENA_TEAM, 4 + Members.size() * (9 + 1));
+    data << uint32(count); // count placeholder
 
     for (MemberList::const_iterator itr = Members.begin(); itr != Members.end(); ++itr)
     {
         if (itr->Guid != session->GetPlayer()->GetGUID())
         {
-            data << itr->Guid.WriteAsPacked();
-            data << uint8(0); // unk
+            Player* member = ObjectAccessor::FindConnectedPlayer(itr->Guid);
+            uint8 level = member ? member->GetLevel() : sCharacterCache->GetCharacterLevelByGuid(itr->Guid);
+
+            data.appendPackGUID(itr->Guid.GetRawValue());
+            data << uint8(level);
+            ++count;
         }
     }
+
+    data.put<uint32>(0, count);
 
     session->SendPacket(&data);
 }
@@ -680,13 +690,13 @@ uint32 ArenaTeam::GetPoints(uint32 memberRating)
 
     // Type penalties for teams < 5v5
     if (Type == ARENA_TEAM_2v2)
-        points *= sWorld->getRate(RATE_ARENA_POINTS_2V2);
+        points *= sWorld->getFloatConfig(RATE_ARENA_POINTS_2V2);
     else if (Type == ARENA_TEAM_3v3)
-        points *= sWorld->getRate(RATE_ARENA_POINTS_3V3);
+        points *= sWorld->getFloatConfig(RATE_ARENA_POINTS_3V3);
 
     sScriptMgr->OnGetArenaPoints(this, points);
 
-    points *= sWorld->getRate(RATE_ARENA_POINTS);
+    points *= sWorld->getFloatConfig(RATE_ARENA_POINTS);
 
     return (uint32) points;
 }
@@ -804,6 +814,11 @@ void ArenaTeam::FinishGame(int32 mod, Map const* bgMap)
     Stats.WeekGames += 1;
     Stats.SeasonGames += 1;
 
+    UpdateRank();
+}
+
+void ArenaTeam::UpdateRank()
+{
     // Update team's rank, start with rank 1 and increase until no team with more rating was found
     Stats.Rank = 1;
     ArenaTeamMgr::ArenaTeamContainer::const_iterator i = sArenaTeamMgr->GetArenaTeamMapBegin();
@@ -1004,6 +1019,9 @@ bool ArenaTeam::FinishWeek()
     {
         itr->WeekGames = 0;
         itr->WeekWins = 0;
+
+        if (Player* player = ObjectAccessor::FindConnectedPlayer(itr->Guid))
+            player->SetArenaTeamInfoField(GetSlot(), ARENA_TEAM_GAMES_WEEK, 0);
     }
 
     return true;
@@ -1011,10 +1029,19 @@ bool ArenaTeam::FinishWeek()
 
 bool ArenaTeam::IsFighting() const
 {
-    for (MemberList::const_iterator itr = Members.begin(); itr != Members.end(); ++itr)
-        if (Player* player = ObjectAccessor::FindPlayer(itr->Guid))
-            if (player->GetMap()->IsBattleArena())
-                return true;
+    for (ArenaTeamMember const& member : Members)
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(member.Guid);
+        if (!player)
+            continue;
+
+        if (player->IsInWorld() && player->GetMap()->IsBattleArena())
+            return true;
+
+        // Still loading into the arena: already out of the queue, and its map may not exist yet
+        if (Battleground const* bg = player->GetBattleground(true); bg && bg->isArena())
+            return true;
+    }
 
     return false;
 }

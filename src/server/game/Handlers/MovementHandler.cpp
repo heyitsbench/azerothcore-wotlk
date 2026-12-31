@@ -22,25 +22,77 @@
 #include "CellImpl.h"
 #include "Chat.h"
 #include "Corpse.h"
+#include "DBCStores.h"
 #include "GameTime.h"
 #include "InstanceSaveMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "MathUtil.h"
+#include "MoveSpline.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Pet.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
 #include "ScriptMgr.h"
 #include "SpellAuras.h"
 #include "Transport.h"
+#include "Unit.h"
+#include "UnitDefines.h"
 #include "UpdateData.h"
 #include "Vehicle.h"
 #include "WaypointMovementGenerator.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
 #define MOVEMENT_PACKET_TIME_DELAY 0
+
+namespace
+{
+    constexpr float TRANSPORT_BOARD_DEFAULT_RADIUS = 100.0f;
+    constexpr float TRANSPORT_BOARD_TOLERANCE = 50.0f;
+    constexpr float ROOT_MOVE_TOLERANCE = 0.5f;
+    constexpr uint32 ROOT_FORBIDDEN_MOVEMENT_FLAGS = MOVEMENTFLAG_MASK_MOVING &
+        ~(MOVEMENTFLAG_PITCH_UP | MOVEMENTFLAG_PITCH_DOWN | MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+    constexpr uint32 FALL_CONTINUING_MOVEMENT_FLAGS = MOVEMENTFLAG_FALLING | MOVEMENTFLAG_SWIMMING |
+        MOVEMENTFLAG_FLYING | MOVEMENTFLAG_CAN_FLY | MOVEMENTFLAG_DISABLE_GRAVITY | MOVEMENTFLAG_ONTRANSPORT;
+
+    bool IsWithinTransportBoardingRange(Position const& moverPos, Transport const* transport)
+    {
+        float radius = TRANSPORT_BOARD_DEFAULT_RADIUS;
+        if (GameObjectTemplate const* goInfo = transport->GetGOInfo())
+        {
+            if (GameObjectDisplayInfoEntry const* displayInfo =
+                sGameObjectDisplayInfoStore.LookupEntry(goInfo->displayId))
+            {
+                if (displayInfo->minX != displayInfo->maxX || displayInfo->minY != displayInfo->maxY ||
+                    displayInfo->minZ != displayInfo->maxZ)
+                {
+                    float const rx = std::max(std::fabs(displayInfo->minX), std::fabs(displayInfo->maxX));
+                    float const ry = std::max(std::fabs(displayInfo->minY), std::fabs(displayInfo->maxY));
+                    float const rz = std::max(std::fabs(displayInfo->minZ), std::fabs(displayInfo->maxZ));
+                    radius = std::sqrt(rx * rx + ry * ry + rz * rz) * transport->GetObjectScale();
+                }
+            }
+        }
+
+        return transport->GetExactDist(&moverPos) <= radius + TRANSPORT_BOARD_TOLERANCE;
+    }
+
+    // A player's own speed ack without usable movement data (the player moves a vehicle, or a spline moves the player):
+    // nearby players only get the speed the server has set
+    void RelayOwnSpeedWithoutMovement(Player* player, UnitMoveType moveType)
+    {
+        if (!player->HasBroadcastRecipients(player))
+            return;
+
+        WorldPacket data(SetSpeed2Opc_table[moveType][static_cast<size_t>(SpeedOpcodeIndex::NPC)], 12);
+        data << player->GetPackGUID();
+        data << player->GetSpeed(moveType);
+        player->SendMessageToSet(&data, player);
+    }
+}
 
 void WorldSession::HandleMoveWorldportAckOpcode(WorldPacket& /*recvData*/)
 {
@@ -51,13 +103,13 @@ void WorldSession::HandleMoveWorldportAckOpcode(WorldPacket& /*recvData*/)
 void WorldSession::HandleMoveWorldportAck()
 {
     // ignore unexpected far teleports
-    if (!GetPlayer()->IsBeingTeleportedFar())
+    if (!GetPlayer()->GetMovementMgr().IsBeingTeleportedFar())
         return;
 
-    GetPlayer()->SetSemaphoreTeleportFar(0);
+    GetPlayer()->GetMovementMgr().SetSemaphoreTeleportFar(0);
 
     // get the teleport destination
-    WorldLocation const& loc = GetPlayer()->GetTeleportDest();
+    WorldLocation const& loc = GetPlayer()->GetMovementMgr().GetTeleportDest();
 
     // possible errors in the coordinate validity check
     if (!MapMgr::IsValidMapCoord(loc))
@@ -86,14 +138,25 @@ void WorldSession::HandleMoveWorldportAck()
             sInstanceSaveMgr->PlayerUnbindInstance(GetPlayer()->GetGUID(), oldMap->GetId(), oldMap->GetDifficulty(), true);
     }
 
+    // A summon pins the dungeon copy it was accepted for: if that copy was reset during the
+    // loading screen, the player goes home instead of into a fresh copy.
+    uint32 pinnedInstanceId = GetPlayer()->GetMovementMgr().GetTeleportDestInstanceId();
+    bool pinnedCopyGone = pinnedInstanceId && mEntry->IsDungeon() && pinnedInstanceId !=
+        sInstanceSaveMgr->PlayerGetDestinationInstanceId(GetPlayer(), loc.GetMapId(), GetPlayer()->GetDifficulty(mEntry->IsRaid()));
+
     // relocate the player to the teleport destination
-    Map* newMap = sMapMgr->CreateMap(loc.GetMapId(), GetPlayer());
+    Map* newMap = pinnedCopyGone ? nullptr : sMapMgr->CreateMap(loc.GetMapId(), GetPlayer());
     // the CanEnter checks are done in TeleporTo but conditions may change
     // while the player is in transit, for example the map may get full
     if (!newMap || newMap->CannotEnter(GetPlayer(), false))
     {
-        LOG_ERROR("network.opcode", "Map {} could not be created for player {}, porting player to homebind", loc.GetMapId(), GetPlayer()->GetGUID().ToString());
-        GetPlayer()->TeleportTo(GetPlayer()->m_homebindMapId, GetPlayer()->m_homebindX, GetPlayer()->m_homebindY, GetPlayer()->m_homebindZ, GetPlayer()->GetOrientation());
+        if (pinnedCopyGone)
+            LOG_DEBUG("maps", "Instance {} of map {} was reset while player {} was loading into it, porting player to homebind", pinnedInstanceId, loc.GetMapId(), GetPlayer()->GetGUID().ToString());
+        else
+            LOG_ERROR("network.opcode", "Map {} could not be created for player {}, porting player to homebind", loc.GetMapId(), GetPlayer()->GetGUID().ToString());
+
+        // newInstance: off the map, the player still has the old map id, and a near teleport would never add them back to one
+        GetPlayer()->GetMovementMgr().TeleportTo(GetPlayer()->m_homebindMapId, GetPlayer()->m_homebindX, GetPlayer()->m_homebindY, GetPlayer()->m_homebindZ, GetPlayer()->GetOrientation(), 0, nullptr, true);
         return;
     }
 
@@ -107,7 +170,17 @@ void WorldSession::HandleMoveWorldportAck()
 
     GetPlayer()->SendInitialPacketsBeforeAddToMap();
 
-    if (GetPlayer()->GetPendingFlightChange() <= GetPlayer()->GetMapChangeOrderCounter())
+    // Clear non-uber commentator mode before CREATE_OBJECT2 unless entering an arena as a spectator.
+    bool const enteringSpectatedArena = newMap->IsBattleArena() && ((BattlegroundMap*)newMap)->GetBG()
+        && _player->HasPendingSpectatorForBG(((BattlegroundMap*)newMap)->GetInstanceId());
+    bool const keepNonUberCommentator = enteringSpectatedArena
+        && sWorld->getBoolConfig(CONFIG_ARENA_COMMENTATOR_ENABLE);
+    bool const clearedNonUberCommentator = !keepNonUberCommentator && _player->IsCommentator()
+        && !_player->IsCommentatorUber();
+    if (clearedNonUberCommentator)
+        _player->SetCommentator(false);
+
+    if (GetPlayer()->GetMovementMgr().GetPendingFlightChange() <= GetPlayer()->GetMovementMgr().GetMapChangeOrderCounter())
     {
         if (!GetPlayer()->HasIncreaseMountedFlightSpeedAura() && !GetPlayer()->HasFlyAura())
             GetPlayer()->m_movementInfo.RemoveMovementFlag(MOVEMENTFLAG_CAN_FLY);
@@ -119,7 +192,7 @@ void WorldSession::HandleMoveWorldportAck()
             GetPlayer()->GetName(), GetPlayer()->GetGUID().ToString(), loc.GetMapId());
         GetPlayer()->ResetMap();
         GetPlayer()->SetMap(oldMap);
-        GetPlayer()->TeleportTo(GetPlayer()->m_homebindMapId, GetPlayer()->m_homebindX, GetPlayer()->m_homebindY, GetPlayer()->m_homebindZ, GetPlayer()->GetOrientation());
+        GetPlayer()->GetMovementMgr().TeleportTo(GetPlayer()->m_homebindMapId, GetPlayer()->m_homebindX, GetPlayer()->m_homebindY, GetPlayer()->m_homebindZ, GetPlayer()->GetOrientation());
         return;
     }
 
@@ -165,8 +238,17 @@ void WorldSession::HandleMoveWorldportAck()
             if (Battleground* bg = _player->GetBattleground(true))
                 if (_player->IsInvitedForBattlegroundInstance(bg->GetInstanceID()))
                 {
+                    BattlegroundTypeId bgTypeId = bg->GetBgTypeID();
+                    BattlegroundQueueTypeId queueTypeId = BattlegroundMgr::BGQueueTypeId(bgTypeId, bg->GetArenaType());
                     bg->DecreaseInvitedCount(_player->GetBgTeamId());
-                    _player->RemoveBattlegroundQueueId(BattlegroundMgr::BGQueueTypeId(bg->GetBgTypeID(), bg->GetArenaType()));
+                    _player->RemoveBattlegroundQueueId(queueTypeId);
+
+                    if (bg->HasFreeSlots())
+                    {
+                        bg->AddToBGFreeSlotQueue();
+                        if (bg->isBattleground())
+                            sBattlegroundMgr->ScheduleQueueUpdate(0, 0, queueTypeId, bgTypeId, bg->GetBracketId());
+                    }
                 }
 
             _player->SetBattlegroundId(0, BATTLEGROUND_TYPE_NONE, PLAYER_MAX_BATTLEGROUND_QUEUES, false, false, TEAM_NEUTRAL);
@@ -181,16 +263,31 @@ void WorldSession::HandleMoveWorldportAck()
 
     // pussywizard: arena spectator stuff
     {
-        if (newMap->IsBattleArena() && ((BattlegroundMap*)newMap)->GetBG() && _player->HasPendingSpectatorForBG(((BattlegroundMap*)newMap)->GetInstanceId()))
+        if (enteringSpectatedArena)
         {
             _player->ClearReceivedSpectatorResetFor();
             _player->SetIsSpectator(true);
             ArenaSpectator::SendCommand(_player, "%sENABLE", SPECTATOR_ADDON_PREFIX);
             ((BattlegroundMap*)newMap)->GetBG()->AddSpectator(_player);
             ArenaSpectator::HandleResetCommand(_player);
+
+            // The client switches to the commentator camera on its own; give it the arena and its roster.
+            if (sWorld->getBoolConfig(CONFIG_ARENA_COMMENTATOR_ENABLE) && _player->IsCommentator())
+            {
+                ArenaSpectator::SendCommentatorMapInfo(_player, ((BattlegroundMap*)newMap)->GetBG());
+                ArenaSpectator::SendCommentatorPlayerInfo(_player, ((BattlegroundMap*)newMap)->GetBG());
+            }
         }
         else
+        {
+            // Set when the player comes back from the arena it spectated.
+            bool const leftSpectatedArena = _player->IsSpectator();
             _player->SetIsSpectator(false);
+
+            // The client kept camera view 6 from the arena; tell it to switch back.
+            if (clearedNonUberCommentator && leftSpectatedArena)
+                ArenaSpectator::SendCommentatorStateChanged(_player, false);
+        }
 
         GetPlayer()->SetPendingSpectatorForBG(0);
 
@@ -211,6 +308,10 @@ void WorldSession::HandleMoveWorldportAck()
         return;
     }
     newMap->LoadGrid(GetPlayer()->GetPositionX(), GetPlayer()->GetPositionY());
+
+    // Another copy of the same zone: UpdateZone has to send the world states of the new map
+    if (GetPlayer()->m_zoneUpdateId == GetPlayer()->GetZoneId())
+        GetPlayer()->m_zoneUpdateId = uint32(-1);
 
     GetPlayer()->SendInitialPacketsAfterAddToMap();
 
@@ -254,7 +355,7 @@ void WorldSession::HandleMoveWorldportAck()
     bool allowMount = !mEntry->IsDungeon() || mEntry->IsBattlegroundOrArena();
     if (mInstance)
     {
-        Difficulty diff = GetPlayer()->GetDifficulty(mEntry->IsRaid());
+        Difficulty diff = newMap->GetDifficulty();
         if (MapDifficulty const* mapDiff = GetMapDifficultyData(mEntry->MapID, diff))
             if (mapDiff->resetTime)
                 if (time_t timeReset = sInstanceSaveMgr->GetResetTimeFor(mEntry->MapID, diff))
@@ -278,8 +379,8 @@ void WorldSession::HandleMoveWorldportAck()
     if (GetPlayer()->pvpInfo.IsHostile)
         GetPlayer()->CastSpell(GetPlayer(), 2479, true);
 
-    // in friendly area
-    else if (GetPlayer()->IsPvP() && !GetPlayer()->HasPlayerFlag(PLAYER_FLAGS_IN_PVP))
+    // in a friendly dungeon, anywhere else the timer started by UpdateZone runs out
+    else if (mEntry->IsDungeon() && GetPlayer()->IsPvP() && !GetPlayer()->HasPlayerFlag(PLAYER_FLAGS_IN_PVP))
         GetPlayer()->UpdatePvP(false, false);
 
     // resummon pet
@@ -296,29 +397,43 @@ void WorldSession::HandleMoveTeleportAck(WorldPacket& recvData)
     ObjectGuid guid;
     recvData >> guid.ReadAsPacked();
 
-    uint32 flags, time;
-    recvData >> flags >> time; // unused
+    uint32 counter, time;
+    recvData >> counter >> time;
     LOG_DEBUG("network.opcode", "Guid {}", guid.ToString());
-    LOG_DEBUG("network.opcode", "Flags {}, time {}", flags, time / IN_MILLISECONDS);
+    LOG_DEBUG("network.opcode", "Counter {}, time {}", counter, time / IN_MILLISECONDS);
 
-    Player* plMover = _player->m_mover->ToPlayer();
-
-    if (!plMover || !plMover->IsBeingTeleportedNear())
+    // The client acks with its own player, even while it moves another unit (possess, vehicle). The ack of an
+    // earlier teleport is ignored: the client has yet to apply the latest one
+    if (guid != _player->GetGUID() || counter != _player->GetMovementMgr().GetNearTeleportAckCounter())
         return;
 
-    if (guid != plMover->GetGUID())
+    // The server already finished this teleport after the timeout: the client now moves from its destination
+    if (_player->GetMovementMgr().IsNearTeleportAckOverdue())
+    {
+        _player->GetMovementMgr().SetNearTeleportAckOverdue(false);
+        return;
+    }
+
+    CompleteNearTeleport();
+}
+
+void WorldSession::CompleteNearTeleport()
+{
+    Player* plMover = _player;
+
+    if (!plMover->GetMovementMgr().IsBeingTeleportedNear())
         return;
 
-    plMover->SetSemaphoreTeleportNear(0);
+    plMover->GetMovementMgr().SetSemaphoreTeleportNear(0);
 
     uint32 old_zone = plMover->GetZoneId();
 
-    WorldLocation const& dest = plMover->GetTeleportDest();
+    WorldLocation const& dest = plMover->GetMovementMgr().GetTeleportDest();
     Position oldPos(*plMover);
 
     plMover->UpdatePosition(dest, true);
 
-    plMover->SetFallInformation(GameTime::GetGameTime().count(), dest.GetPositionZ());
+    plMover->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), dest.GetPositionZ());
 
     // xinef: teleport pets if they are not unsummoned
     if (Pet* pet = plMover->GetPet())
@@ -326,6 +441,8 @@ void WorldSession::HandleMoveTeleportAck(WorldPacket& recvData)
         if (!pet->IsWithinDist3d(plMover, plMover->GetMap()->GetVisibilityRange() - 5.0f))
             pet->NearTeleportTo(plMover->GetPositionX(), plMover->GetPositionY(), plMover->GetPositionZ(), pet->GetOrientation());
     }
+
+    plMover->TeleportControllableGuardiansToSelf();
 
     if (oldPos.GetExactDist2d(plMover) > 100.0f)
     {
@@ -339,10 +456,6 @@ void WorldSession::HandleMoveTeleportAck(WorldPacket& recvData)
             // honorless target
             if (plMover->pvpInfo.IsHostile)
                 plMover->CastSpell(plMover, 2479, true);
-
-            // in friendly area
-            else if (plMover->IsPvP() && !plMover->HasPlayerFlag(PLAYER_FLAGS_IN_PVP))
-                plMover->UpdatePvP(false, false);
         }
     }
 
@@ -370,7 +483,7 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
     Player* plrMover = mover->ToPlayer();
 
     // ignore, waiting processing in WorldSession::HandleMoveWorldportAckOpcode and WorldSession::HandleMoveTeleportAck
-    if (plrMover && plrMover->IsBeingTeleported())
+    if (plrMover && plrMover->GetMovementMgr().IsAwaitingTeleportAck())
     {
         recvData.rfinish();                     // prevent warnings spam
         return;
@@ -394,6 +507,14 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
         return;
     }
 
+    // Drop movement while the server has revoked client control
+    if (mover->HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED) ||
+        (plrMover == _player && _player->IsCharmed()))
+    {
+        recvData.rfinish();                     // prevent warnings spam
+        return;
+    }
+
     MovementInfo movementInfo;
     movementInfo.guid = guid;
     ReadMovementInfo(recvData, &movementInfo);
@@ -408,7 +529,12 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
         return;
 
     /* process position-change */
-    WorldPacket data(opcode, recvData.size());
+    if (!mover->HasBroadcastRecipients(_player))
+        return;
+
+    // Clients don't handle CMSG_MOVE_SET_FLY from the server: a heartbeat tells them that the mover started or
+    // stopped flying
+    WorldPacket data(opcode == CMSG_MOVE_SET_FLY ? uint16(MSG_MOVE_HEARTBEAT) : opcode, recvData.size());
     WriteMovementInfo(&data, &movementInfo);
     mover->SendMessageToSet(&data, _player);
 }
@@ -431,18 +557,22 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
 {
     SynchronizeMovement(movementInfo);
 
-    mover->UpdatePosition(movementInfo.pos);
-    mover->m_movementInfo = movementInfo;
+    Position const oldPos = mover->GetPosition();
 
-    if (mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
+    mover->UpdatePosition(movementInfo.pos);
+
+    if (movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
     {
         // if we boarded a transport, add us to it (generalized for both players and creatures)
         if (!mover->GetTransport())
         {
             if (Transport* transport = mover->GetMap()->GetTransport(movementInfo.transport.guid))
             {
-                mover->SetTransport(transport);
-                transport->AddPassenger(mover);
+                if (IsWithinTransportBoardingRange(oldPos, transport))
+                {
+                    mover->SetTransport(transport);
+                    transport->AddPassenger(mover);
+                }
             }
         }
         else if (mover->GetTransport()->GetGUID() != movementInfo.transport.guid)
@@ -452,23 +582,23 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
             mover->GetTransport()->RemovePassenger(mover);
             if (Transport* transport = mover->GetMap()->GetTransport(movementInfo.transport.guid))
             {
-                foundNewTransport = true;
-                mover->SetTransport(transport);
-                transport->AddPassenger(mover);
+                if (IsWithinTransportBoardingRange(oldPos, transport))
+                {
+                    foundNewTransport = true;
+                    mover->SetTransport(transport);
+                    transport->AddPassenger(mover);
+                }
             }
 
             if (!foundNewTransport)
-            {
                 mover->SetTransport(nullptr);
-                movementInfo.transport.Reset();
-            }
         }
 
-        if (!mover->GetTransport() && !mover->GetVehicle())
+        Unit const* vehicleBase = mover->GetVehicleBase();
+        if (!mover->GetTransport() && (!vehicleBase || movementInfo.transport.guid != vehicleBase->GetGUID()))
         {
-            GameObject* go = mover->GetMap()->GetGameObject(movementInfo.transport.guid);
-            if (!go || go->GetGoType() != GAMEOBJECT_TYPE_TRANSPORT)
-                movementInfo.RemoveMovementFlag(MOVEMENTFLAG_ONTRANSPORT);
+            movementInfo.RemoveMovementFlag(MOVEMENTFLAG_ONTRANSPORT);
+            movementInfo.transport.Reset();
         }
     }
     else
@@ -485,6 +615,8 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
         }
     }
 
+    mover->m_movementInfo = movementInfo;
+
     // Some vehicles allow the passenger to turn by himself
     if (Vehicle* vehicle = mover->GetVehicle())
     {
@@ -500,12 +632,9 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
 
     if (Player* plrMover = mover->ToPlayer()) // nothing is charmed, or player charmed
     {
-        if (plrMover->IsSitState() && (movementInfo.flags & (MOVEMENTFLAG_MASK_MOVING | MOVEMENTFLAG_MASK_TURNING)))
-            plrMover->SetStandState(UNIT_STAND_STATE_STAND);
-
         if (movementInfo.pos.GetPositionZ() < plrMover->GetMap()->GetMinHeight(movementInfo.pos.GetPositionX(), movementInfo.pos.GetPositionY()))
         {
-            if (!plrMover->GetBattleground() || !plrMover->GetBattleground()->HandlePlayerUnderMap(_player))
+            if (!plrMover->GetBattleground() || !plrMover->GetBattleground()->HandlePlayerUnderMap(plrMover))
             {
                 if (plrMover->IsAlive())
                 {
@@ -514,7 +643,7 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
                         return;
 
                     plrMover->SetPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
-                    plrMover->EnvironmentalDamage(DAMAGE_FALL_TO_VOID, GetPlayer()->GetMaxHealth());
+                    plrMover->EnvironmentalDamage(DAMAGE_FALL_TO_VOID, plrMover->GetMaxHealth());
                     // player can be alive if GM
                     if (plrMover->IsAlive())
                         plrMover->KillPlayer();
@@ -528,16 +657,41 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
     }
 }
 
+bool WorldSession::VerifyMovementPosition(MovementInfo const& movementInfo, Player* plrMover) const
+{
+    bool valid = movementInfo.pos.IsPositionValid();
+    if (valid && movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
+    {
+        // pos is the world position and transport.pos the offset on the transport (the seat offset on a vehicle): a
+        // sanity bound keeps their sum on the map
+        Position const& offset = movementInfo.transport.pos;
+        valid = Acore::IsValidMapCoord(movementInfo.pos.GetPositionX() + offset.GetPositionX(),
+            movementInfo.pos.GetPositionY() + offset.GetPositionY(),
+            movementInfo.pos.GetPositionZ() + offset.GetPositionZ(),
+            movementInfo.pos.GetOrientation() + offset.GetOrientation());
+    }
+
+    if (!valid && plrMover)
+        sScriptMgr->AnticheatUpdateMovementInfo(plrMover, movementInfo);
+
+    return valid;
+}
+
 bool WorldSession::VerifyMovementInfo(MovementInfo const& movementInfo, Player* plrMover, Unit* mover, Opcodes opcode) const
 {
-    if (!movementInfo.pos.IsPositionValid())
-    {
-        if (plrMover)
-        {
-            sScriptMgr->AnticheatUpdateMovementInfo(plrMover, movementInfo);
-        }
-
+    if (!VerifyMovementPosition(movementInfo, plrMover))
         return false;
+
+    // Ignore out-of-map positions sent while controlling another player.
+    if (Player const* controlledPlayer = mover->ToPlayer(); controlledPlayer && controlledPlayer != _player)
+    {
+        Map const* map = controlledPlayer->FindMap();
+        if (!map)
+            return false;
+
+        if (movementInfo.pos.GetPositionZ() < map->GetMinHeight(movementInfo.pos.GetPositionX(),
+                                                                movementInfo.pos.GetPositionY()))
+            return false;
     }
 
     if (!mover->movespline->Finalized())
@@ -550,7 +704,7 @@ bool WorldSession::VerifyMovementInfo(MovementInfo const& movementInfo, Player* 
     if (mover->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
     {
         // Xinef: skip moving packets
-        if (movementInfo.HasMovementFlag(MOVEMENTFLAG_MASK_MOVING))
+        if (movementInfo.HasMovementFlag(MOVEMENTFLAG_MASK_CHANGING_POSITION))
         {
             if (plrMover)
             {
@@ -590,55 +744,173 @@ bool WorldSession::VerifyMovementInfo(MovementInfo const& movementInfo, Player* 
             }
             return false;
         }
-
-        if (!Acore::IsValidMapCoord(movementInfo.pos.GetPositionX() + movementInfo.transport.pos.GetPositionX(), movementInfo.pos.GetPositionY() + movementInfo.transport.pos.GetPositionY(),
-            movementInfo.pos.GetPositionZ() + movementInfo.transport.pos.GetPositionZ(), movementInfo.pos.GetOrientation() + movementInfo.transport.pos.GetOrientation()))
-        {
-            if (plrMover)
-            {
-                sScriptMgr->AnticheatUpdateMovementInfo(plrMover, movementInfo);
-            }
-
-            return false;
-        }
     }
 
     // rooted mover sent packet without root or moving AND root - ignore, due to client crash possibility
     if (opcode != CMSG_FORCE_MOVE_UNROOT_ACK)
-        if (mover->IsRooted() && (!movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT) || movementInfo.HasMovementFlag(MOVEMENTFLAG_MASK_MOVING)))
+        if (mover->IsRooted() && (!movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT) ||
+            movementInfo.HasMovementFlag(MOVEMENTFLAG_MASK_CHANGING_POSITION)))
             return false;
+
+    if (Player const* playerMover = mover->ToPlayer();
+        opcode != CMSG_FORCE_MOVE_ROOT_ACK && playerMover && playerMover->GetMovementMgr().IsRootEnforced())
+    {
+        if (movementInfo.HasMovementFlag(ROOT_FORBIDDEN_MOVEMENT_FLAGS))
+            return false;
+
+        if (!mover->GetVehicle())
+        {
+            if (Transport const* transport = mover->GetTransport())
+            {
+                if (movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT) &&
+                    movementInfo.transport.guid == transport->GetGUID())
+                {
+                    if (movementInfo.transport.pos.GetExactDist2d(&mover->m_movementInfo.transport.pos) >
+                        ROOT_MOVE_TOLERANCE)
+                        return false;
+                }
+                else if (movementInfo.pos.GetExactDist2d(mover) > ROOT_MOVE_TOLERANCE)
+                    return false;
+            }
+            else if (movementInfo.pos.GetExactDist2d(mover) > ROOT_MOVE_TOLERANCE)
+                return false;
+        }
+    }
 
     return true;
 }
 
+// An ack whose movement ProcessMovementInfo ignored for a pending or unacked near teleport still tells nearby players
+// about the change (speed, collision height, flags, root): they learn it from this relay only. It carries the server's
+// state for after the teleport: position, the status flags TeleportTo keeps, and the transport the player is on.
+// Only ackFlags, the flag a flag ack answers, comes from the client. Like every relay of a player's packet it never
+// carries MOVEMENTFLAG_ROOT (ReadMovementInfo strips it): MSG_MOVE_ROOT / MSG_MOVE_UNROOT say it.
+void WorldSession::RelayAckDuringTeleport(Player* plrMover, Opcodes relayOpcode, MovementInfo const& ack,
+                                          uint32 ackFlags, Optional<float> value)
+{
+    if (!plrMover || !plrMover->GetMovementMgr().IsAwaitingTeleportAck() || plrMover->GetMovementMgr().IsBeingTeleportedFar())
+        return;
+
+    if (!plrMover->HasBroadcastRecipients(_player))
+        return;
+
+    MovementInfo relay;
+    relay.guid = plrMover->GetGUID();
+    relay.flags = plrMover->GetUnitMovementFlags() & MOVEMENTFLAG_MASK_HAS_PLAYER_STATUS_OPCODE & ~MOVEMENTFLAG_ROOT;
+    relay.time = getMSTime();
+
+    if (plrMover->GetMovementMgr().IsBeingTeleportedNear())
+        relay.pos.Relocate(plrMover->GetMovementMgr().GetTeleportDest());
+    else
+        relay.pos.Relocate(plrMover->GetPosition());
+
+    if (Transport* transport = plrMover->GetTransport())
+    {
+        float x, y, z, o;
+        relay.pos.GetPosition(x, y, z, o);
+        transport->CalculatePassengerOffset(x, y, z, &o);
+        relay.AddMovementFlag(MOVEMENTFLAG_ONTRANSPORT);
+        relay.transport.guid = transport->GetGUID();
+        relay.transport.pos.Relocate(x, y, z, o);
+    }
+
+    relay.RemoveMovementFlag(ackFlags);
+    relay.AddMovementFlag(ack.GetMovementFlags() & ackFlags);
+
+    WorldPacket data(relayOpcode, 64);
+    WriteMovementInfo(&data, &relay);
+    if (value)
+        data << *value;
+
+    plrMover->SendMessageToSet(&data, _player);
+}
+
 bool WorldSession::ProcessMovementInfo(MovementInfo& movementInfo, Unit* mover, Player* plrMover, WorldPacket& recvData)
 {
+    // Positions sent before the client applied a pending teleport are stale: keep the server one until the ack
+    if (plrMover && plrMover->GetMovementMgr().IsAwaitingTeleportAck())
+        return false;
+
     Opcodes opcode = (Opcodes)recvData.GetOpcode();
     if (!VerifyMovementInfo(movementInfo, plrMover, mover, opcode))
         return false;
 
-    if (mover->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || (mover->IsCreature() && mover->IsImmobilizedState()))
+    // A rooted creature stays where the server has it. The unroot ack comes while the root flag is still set.
+    // So does a controlled unit that is feared or confused: the server moves it
+    bool const movedByServer = mover != _player && mover->HasUnitState(UNIT_STATE_FLEEING | UNIT_STATE_CONFUSED);
+    if (movedByServer || mover->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || (mover->IsCreature() &&
+        (mover->IsImmobilizedState() || (mover->IsRooted() && opcode != CMSG_FORCE_MOVE_UNROOT_ACK))))
     {
         movementInfo.pos.Relocate(mover->GetPositionX(), mover->GetPositionY(), mover->GetPositionZ());
+
+        if (movedByServer)
+        {
+            movementInfo.pos.SetOrientation(mover->GetOrientation());
+            movementInfo.RemoveMovementFlag(MOVEMENTFLAG_MASK_MOVING_OR_TURN);
+        }
 
         if (mover->IsCreature())
         {
             movementInfo.transport.guid = mover->m_movementInfo.transport.guid;
             movementInfo.transport.pos.Relocate(mover->m_movementInfo.transport.pos.GetPositionX(), mover->m_movementInfo.transport.pos.GetPositionY(), mover->m_movementInfo.transport.pos.GetPositionZ());
             movementInfo.transport.seat = mover->m_movementInfo.transport.seat;
+
+            // Keep the transport flag too: without it, every client that loads a seat riding on a vehicle later
+            // shows it detached from that vehicle
+            if (mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
+                movementInfo.AddMovementFlag(MOVEMENTFLAG_ONTRANSPORT);
+            else
+                movementInfo.RemoveMovementFlag(MOVEMENTFLAG_ONTRANSPORT);
+        }
+    }
+    else if (opcode != CMSG_FORCE_MOVE_ROOT_ACK && plrMover && plrMover->GetMovementMgr().IsRootEnforced() && !mover->GetVehicle())
+    {
+        if (Transport const* transport = mover->GetTransport();
+            transport && movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT) &&
+            movementInfo.transport.guid == transport->GetGUID())
+        {
+            movementInfo.transport.pos.Relocate(mover->m_movementInfo.transport.pos.GetPositionX(),
+                mover->m_movementInfo.transport.pos.GetPositionY());
+
+            float x, y, z, o;
+            movementInfo.transport.pos.GetPosition(x, y, z, o);
+            transport->CalculatePassengerPosition(x, y, z, &o);
+            if (Acore::IsValidMapCoord(x, y, z))
+                movementInfo.pos.Relocate(x, y, z, o);
+            else
+                movementInfo.pos.Relocate(mover->GetPositionX(), mover->GetPositionY());
+        }
+        else
+        {
+            movementInfo.pos.Relocate(mover->GetPositionX(), mover->GetPositionY());
+
+            if (movementInfo.HasMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
+            {
+                if (Transport const* targetTransport = mover->GetMap()->GetTransport(movementInfo.transport.guid))
+                {
+                    float x, y, z;
+                    movementInfo.pos.GetPosition(x, y, z);
+                    targetTransport->CalculatePassengerOffset(x, y, z);
+                    movementInfo.transport.pos.Relocate(x, y, z);
+                }
+            }
         }
     }
 
     // fall damage generation (ignore in flight case that can be triggered also at lags in moment teleportation to another map).
-    if (opcode == MSG_MOVE_FALL_LAND && plrMover && !plrMover->IsInFlight())
+    // A fall the client ends without MSG_MOVE_FALL_LAND counts too, unless it ends in water, in the air or on a
+    // transport
+    bool const fallEnded = opcode == MSG_MOVE_FALL_LAND || (plrMover && opcode != MSG_MOVE_START_SWIM &&
+        plrMover->GetMovementMgr().IsFallingByClient() && !movementInfo.HasMovementFlag(FALL_CONTINUING_MOVEMENT_FLAGS));
+    if (fallEnded && plrMover && !plrMover->IsInFlight())
     {
-        plrMover->HandleFall(movementInfo);
+        plrMover->GetMovementMgr().HandleFall(movementInfo);
 
         sScriptMgr->AnticheatSetJumpingbyOpcode(plrMover, false);
     }
 
     // interrupt parachutes upon falling or landing in water
-    if (opcode == MSG_MOVE_FALL_LAND || opcode == MSG_MOVE_START_SWIM)
+    if (fallEnded || opcode == MSG_MOVE_START_SWIM)
     {
         mover->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_LANDING); // Parachutes
 
@@ -662,15 +934,21 @@ bool WorldSession::ProcessMovementInfo(MovementInfo& movementInfo, Unit* mover, 
 
     if (movementInfo.GetMovementFlags() & MOVEMENTFLAG_MASK_MOVING_OR_TURN)
     {
-        if (mover->IsStandState())
+        if (mover->IsStandUpOnMovementState())
             mover->SetStandState(UNIT_STAND_STATE_STAND);
-        mover->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_ONESHOT_NONE);
+
+        mover->ClearEmoteState();
     }
 
     HandleMoverRelocation(movementInfo, mover);
 
     if (plrMover)
-        plrMover->UpdateFallInformationIfNeed(movementInfo, opcode);
+    {
+        if (fallEnded || opcode == MSG_MOVE_START_SWIM)
+            plrMover->GetMovementMgr().OnMoveLanding();
+
+        plrMover->GetMovementMgr().UpdateFallInformationIfNeed(movementInfo, opcode);
+    }
 
     return true;
 }
@@ -692,31 +970,38 @@ void WorldSession::HandleForceSpeedChangeAck(WorldPacket& recvData)
     ReadMovementInfo(recvData, &movementInfo);
     recvData >> newspeed;
 
-    Unit* mover = _player->m_mover;
-
-    // pussywizard: special check, only player mover allowed here
-    if (guid != mover->GetGUID() || guid != _player->GetGUID())
-    {
-        recvData.rfinish(); // prevent warnings spam
-        return;
-    }
-
     // old map - async processing, ignore
-    if (counter <= _player->GetMapChangeOrderCounter())
+    if (counter <= _player->GetMovementMgr().GetMapChangeOrderCounter())
         return;
 
-    if (!ProcessMovementInfo(movementInfo, mover, _player, recvData))
-    {
-        recvData.rfinish();                     // prevent warnings spam
-        return;
-    }
+    Unit* mover = _player->m_mover;
+    bool const isMoverValid = mover && mover->IsInWorld() && !mover->IsDuringRemoveFromWorld() &&
+        guid == mover->GetGUID();
 
     if (opcode == CMSG_MOVE_SET_COLLISION_HGT_ACK)
     {
-        WorldPacket data(MSG_MOVE_SET_COLLISION_HGT, 18);
-        WriteMovementInfo(&data, &movementInfo);
-        data << newspeed; // new collision height
-        mover->SendMessageToSet(&data, _player);
+        if (!isMoverValid)
+        {
+            recvData.rfinish(); // prevent warnings spam
+            return;
+        }
+
+        Player* plrMover = mover->ToPlayer();
+        if (!ProcessMovementInfo(movementInfo, mover, plrMover, recvData))
+        {
+            recvData.rfinish();                     // prevent warnings spam
+            RelayAckDuringTeleport(plrMover, MSG_MOVE_SET_COLLISION_HGT, movementInfo, 0, mover->GetCollisionHeight());
+            return;
+        }
+
+        if (mover->HasBroadcastRecipients(_player))
+        {
+            WorldPacket data(MSG_MOVE_SET_COLLISION_HGT, 18);
+            WriteMovementInfo(&data, &movementInfo);
+            data << mover->GetCollisionHeight(); // the height the server set, not the client's echo
+            mover->SendMessageToSet(&data, _player);
+        }
+
         return;
     }
 
@@ -743,22 +1028,63 @@ void WorldSession::HandleForceSpeedChangeAck(WorldPacket& recvData)
             return;
     }
 
-    sScriptMgr->AnticheatSetUnderACKmount(_player);
-
-    SpeedOpcodePair const& speedOpcodes = SetSpeed2Opc_table[move_type];
-    WorldPacket data(speedOpcodes[static_cast<size_t>(SpeedOpcodeIndex::ACK_RESPONSE)], 18);
-    WriteMovementInfo(&data, &movementInfo);
-    data << newspeed;
-    mover->SendMessageToSet(&data, _player);
+    bool const isSelf = guid == _player->GetGUID();
 
     // skip all forced speed changes except last and unexpected
     // in run/mounted case used one ACK and it must be skipped.m_forced_speed_changes[MOVE_RUN} store both.
-    if (_player->m_forced_speed_changes[force_move_type] > 0)
+    // Counted before the mover/movement checks: an ack for the player's own change still answers it
+    // after switching movers
+    bool skipSpeedCheck = false;
+    bool const speedChangePending = isSelf && _player->m_forced_speed_changes[force_move_type] > 0;
+    if (speedChangePending)
     {
         --_player->m_forced_speed_changes[force_move_type];
-        if (_player->m_forced_speed_changes[force_move_type] > 0)
-            return;
+        skipSpeedCheck = _player->m_forced_speed_changes[force_move_type] > 0;
     }
+
+    if (!isMoverValid)
+    {
+        recvData.rfinish(); // prevent warnings spam
+
+        if (speedChangePending)
+            RelayOwnSpeedWithoutMovement(_player, move_type);
+
+        return;
+    }
+
+    SpeedOpcodePair const& speedOpcodes = SetSpeed2Opc_table[move_type];
+    Player* plrMover = mover->ToPlayer();
+
+    if (!ProcessMovementInfo(movementInfo, mover, plrMover, recvData))
+    {
+        recvData.rfinish();                     // prevent warnings spam
+
+        // The speed check below does not run for an ignored ack: relay the speed the server set, not the echo
+        if (!isSelf || speedChangePending)
+        {
+            if (plrMover && plrMover->GetMovementMgr().IsAwaitingTeleportAck())
+                RelayAckDuringTeleport(plrMover, speedOpcodes[static_cast<size_t>(SpeedOpcodeIndex::ACK_RESPONSE)],
+                    movementInfo, 0, mover->GetSpeed(move_type));
+            else if (speedChangePending)
+                RelayOwnSpeedWithoutMovement(_player, move_type);
+        }
+
+        return;
+    }
+
+    if (isSelf)
+        sScriptMgr->AnticheatSetUnderACKmount(_player);
+
+    if (mover->HasBroadcastRecipients(_player))
+    {
+        WorldPacket data(speedOpcodes[static_cast<size_t>(SpeedOpcodeIndex::ACK_RESPONSE)], 18);
+        WriteMovementInfo(&data, &movementInfo);
+        data << (isSelf ? newspeed : mover->GetSpeed(move_type));
+        mover->SendMessageToSet(&data, _player);
+    }
+
+    if (!isSelf || skipSpeedCheck)
+        return;
 
     if (!_player->GetTransport() && std::fabs(_player->GetSpeed(move_type) - newspeed) > 0.01f)
     {
@@ -796,21 +1122,14 @@ void WorldSession::HandleMoveNotActiveMover(WorldPacket& recvData)
 {
     LOG_DEBUG("network", "WORLD: Recvd CMSG_MOVE_NOT_ACTIVE_MOVER");
 
-    ObjectGuid old_mover_guid;
-    recvData >> old_mover_guid.ReadAsPacked();
+    // The client stopped its own character and sends its state. The server doesn't take the state from the client, it
+    // stops the player itself. SetClientControl did that already, but a movement packet or an ack that the client sent
+    // before it stopped can have set the moving flags again.
+    recvData.rfinish();
 
-    // pussywizard: typical check for incomming movement packets
-    if (!_player->m_mover || !_player->m_mover->IsInWorld() || _player->m_mover->IsDuringRemoveFromWorld() || old_mover_guid != _player->m_mover->GetGUID())
-    {
-        recvData.rfinish(); // prevent warnings spam
-        return;
-    }
-
-    MovementInfo mi;
-    mi.guid = old_mover_guid;
-    ReadMovementInfo(recvData, &mi);
-
-    _player->m_mover->m_movementInfo = mi;
+    // Another player may move this one by now (Mind Control): its movement packets set the flags then
+    if (!_player->m_movedByPlayer || _player->m_movedByPlayer == _player)
+        _player->StopClientMovement();
 }
 
 void WorldSession::HandleMountSpecialAnimOpcode(WorldPacket& /*recvData*/)
@@ -837,7 +1156,17 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
         return;
     }
 
-    recvData.read_skip<uint32>();                          // unk
+    uint32 counter;
+    recvData >> counter;
+
+    // Only the ack of the last knockback the server sent is relayed; old map - async processing, ignore
+    if (!_player->GetMovementMgr().MatchesPendingKnockback(counter) || counter <= _player->GetMovementMgr().GetMapChangeOrderCounter())
+    {
+        recvData.rfinish(); // prevent warnings spam
+        return;
+    }
+
+    _player->GetMovementMgr().SetPendingKnockback(std::nullopt);
 
     MovementInfo movementInfo;
     movementInfo.guid = guid;
@@ -846,38 +1175,48 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
     // Relocate the mover to the acknowledged position. Otherwise the server (and the
     // MSG_MOVE_KNOCK_BACK broadcast below) keeps using the pre-knockback position until
     // the next regular movement packet arrives, desyncing the unit for nearby clients
-    if (!ProcessMovementInfo(movementInfo, mover, mover->ToPlayer(), recvData))
+    Player* plrMover = mover->ToPlayer();
+    if (!ProcessMovementInfo(movementInfo, mover, plrMover, recvData))
     {
         recvData.rfinish(); // prevent warnings spam
         return;
     }
 
-    if (mover->IsPlayer() && static_cast<Player*>(mover)->IsFreeFlying())
+    if (plrMover)
+        plrMover->GetMovementMgr().SetCanTeleport(true);
+
+    if (mover->HasBroadcastRecipients(_player))
+    {
+        WorldPacket data(MSG_MOVE_KNOCK_BACK, 66);
+        WriteMovementInfo(&data, &movementInfo);
+        // knockback specific info
+        data << movementInfo.jump.sinAngle;
+        data << movementInfo.jump.cosAngle;
+        data << movementInfo.jump.xyspeed;
+        data << movementInfo.jump.zspeed;
+
+        mover->SendMessageToSet(&data, _player);
+    }
+
+    // The client can't fly any more after a knockback until the server allows it again
+    if (mover->HasFlyAura() || mover->HasIncreaseMountedFlightSpeedAura() || (!plrMover && mover->IsFlightEnabled()))
         mover->SetCanFly(true);
-
-    WorldPacket data(MSG_MOVE_KNOCK_BACK, 66);
-    WriteMovementInfo(&data, &movementInfo);
-    _player->SetCanTeleport(true);
-    // knockback specific info
-    data << movementInfo.jump.sinAngle;
-    data << movementInfo.jump.cosAngle;
-    data << movementInfo.jump.xyspeed;
-    data << movementInfo.jump.zspeed;
-
-    _player->SendMessageToSet(&data, false);
 }
 
 void WorldSession::HandleSummonResponseOpcode(WorldPacket& recvData)
 {
-    if (!_player->IsAlive() || _player->IsInCombat())
-        return;
-
     ObjectGuid summoner_guid;
     bool agree;
     recvData >> summoner_guid;
     recvData >> agree;
 
-    if (agree && _player->IsSummonAsSpectator())
+    // The client only accepts a summon while alive, out of combat and not stunned, fleeing or confused; the summon
+    // stays pending. It can always be declined.
+    if (agree && (!_player->IsAlive() || _player->IsInCombat() ||
+        _player->HasUnitFlag(UNIT_FLAG_STUNNED | UNIT_FLAG_FLEEING | UNIT_FLAG_CONFUSED)))
+        return;
+
+    if (agree && _player->GetMovementMgr().IsSummonAsSpectator())
     {
         ChatHandler chc(this);
         if (Player* summoner = ObjectAccessor::FindPlayer(summoner_guid))
@@ -887,8 +1226,8 @@ void WorldSession::HandleSummonResponseOpcode(WorldPacket& recvData)
 
         agree = false;
     }
-    _player->SetSummonAsSpectator(false);
-    _player->SummonIfPossible(agree, summoner_guid);
+    _player->GetMovementMgr().SetSummonAsSpectator(false);
+    _player->GetMovementMgr().SummonIfPossible(agree, summoner_guid);
 }
 
 void WorldSession::HandleMoveTimeSkippedOpcode(WorldPacket& recvData)
@@ -917,10 +1256,13 @@ void WorldSession::HandleMoveTimeSkippedOpcode(WorldPacket& recvData)
 
     mover->m_movementInfo.time += timeSkipped;
 
-    WorldPacket data(MSG_MOVE_TIME_SKIPPED, recvData.size());
-    data << guid.WriteAsPacked();
-    data << timeSkipped;
-    GetPlayer()->SendMessageToSet(&data, false);
+    if (mover->HasBroadcastRecipients(_player))
+    {
+        WorldPacket data(MSG_MOVE_TIME_SKIPPED, recvData.size());
+        data << guid.WriteAsPacked();
+        data << timeSkipped;
+        mover->SendMessageToSet(&data, _player);
+    }
 }
 
 void WorldSession::HandleTimeSyncResp(WorldPacket& recvData)
@@ -1009,37 +1351,71 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
 
     Unit* mover = _player->m_mover;
 
-    if (mover->GetGUID() != guid)
+    if (!mover || mover->GetGUID() != guid)
         return;
+
+    Player* plrMover = mover->ToPlayer();
 
     if (opcode == CMSG_FORCE_MOVE_UNROOT_ACK) // unroot case
     {
-        if (!mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT))
-            return;
+        if (plrMover)
+        {
+            if (plrMover->IsImmobilizedState() || !plrMover->GetMovementMgr().MatchesPendingUnroot(counter))
+                return;
+        }
+        else
+        {
+            if (!mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT))
+                return;
 
-        // Legit unroots clear the state first, so a still immobilized mover was never sent one.
-        // This ack bypasses VerifyMovementInfo()'s root check, so accepting it clears
-        // MOVEMENTFLAG_ROOT permanently. Creatures only: ResurrectPlayer() unroots packet-only.
-        if (mover->IsCreature() && mover->IsImmobilizedState())
-            return;
+            // Legit unroots clear the state first, so a still immobilized mover was never sent one.
+            // This ack bypasses VerifyMovementInfo()'s root check, so accepting it clears
+            // MOVEMENTFLAG_ROOT permanently.
+            if (mover->IsCreature() && mover->IsImmobilizedState())
+                return;
+        }
     }
     else // root case
     {
-        if (mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT))
+        if (plrMover)
+        {
+            if (!plrMover->GetMovementMgr().MatchesPendingRoot(counter))
+                return;
+        }
+        else if (mover->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_ROOT))
             return;
     }
 
     // old map - async processing, ignore
-    if (counter <= _player->GetMapChangeOrderCounter())
+    if (counter <= _player->GetMovementMgr().GetMapChangeOrderCounter())
         return;
 
-    if (!ProcessMovementInfo(movementInfo, mover, _player, recvData))
+    // Before the movement is processed: an ack whose movement is ignored still answers its root or unroot
+    if (plrMover)
+    {
+        if (opcode == CMSG_FORCE_MOVE_UNROOT_ACK)
+            plrMover->GetMovementMgr().ClearPendingUnroot();
+        else
+            plrMover->GetMovementMgr().OnMoveRootAcked(movementInfo.HasMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_PENDING_ROOT));
+    }
+
+    Opcodes const response = opcode == CMSG_FORCE_MOVE_UNROOT_ACK ? MSG_MOVE_UNROOT : MSG_MOVE_ROOT;
+
+    if (!ProcessMovementInfo(movementInfo, mover, plrMover, recvData))
+    {
+        if (!_player->GetMovementMgr().IsExpectingChangeTransport())
+            RelayAckDuringTeleport(plrMover, response, movementInfo, 0);
+
+        return;
+    }
+
+    if (_player->GetMovementMgr().IsExpectingChangeTransport())
         return;
 
-    if (_player->IsExpectingChangeTransport())
+    if (!mover->HasBroadcastRecipients(_player))
         return;
 
-    WorldPacket data(opcode == CMSG_FORCE_MOVE_UNROOT_ACK ? MSG_MOVE_UNROOT : MSG_MOVE_ROOT);
+    WorldPacket data(response);
     WriteMovementInfo(&data, &movementInfo);
     mover->SendMessageToSet(&data, _player);
 }

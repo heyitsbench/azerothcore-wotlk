@@ -32,6 +32,7 @@
 #include "GridNotifiers.h"
 #include "Group.h"
 #include "InstanceScript.h"
+#include "Item.h"
 #include "Language.h"
 #include "Log.h"
 #include "MapMgr.h"
@@ -41,7 +42,9 @@
 #include "Opcodes.h"
 #include "OutdoorPvPMgr.h"
 #include "Pet.h"
+#include "PetPackets.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
 #include "RBAC.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
@@ -52,6 +55,7 @@
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
+#include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
 #include "Totem.h"
@@ -60,7 +64,10 @@
 #include "Util.h"
 #include "Vehicle.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
+#include "WorldSession.h"
+#include <vector>
 
  /// @todo: this import is not necessary for compilation and marked as unused by the IDE
 //  however, for some reasons removing it would cause a damn linking issue
@@ -273,7 +280,9 @@ void Spell::EffectResurrectNew(SpellEffIndex effIndex)
     uint32 health = damage;
     uint32 mana = m_spellInfo->Effects[effIndex].MiscValue;
     ExecuteLogEffectResurrect(effIndex, target);
-    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(), unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana);
+    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(),
+        unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana,
+        !m_spellInfo->HasAttribute(SPELL_ATTR3_NO_RES_TIMER));
     SendResurrectRequest(target);
 }
 
@@ -781,9 +790,9 @@ void Spell::EffectDummy(SpellEffIndex effIndex)
     // pet auras
     if (unitCaster)
     {
-        if (PetAura const* petSpell = sSpellMgr->GetPetAura(m_spellInfo->Id, effIndex))
+        if (sSpellMgr->GetPetAura(m_spellInfo->Id, effIndex))
         {
-            unitCaster->AddPetAura(petSpell);
+            unitCaster->AddPetAura(m_spellInfo->Id, effIndex);
             return;
         }
     }
@@ -877,51 +886,6 @@ void Spell::EffectTriggerSpell(SpellEffIndex effIndex)
 
                     for (uint32 j = 0; j < spell->StackAmount; ++j)
                         unitCaster->CastSpell(unitTarget, spell->Id, true);
-                    return;
-                }
-            // Cloak of Shadows
-            case 35729:
-                {
-                    if (!unitCaster)
-                        return;
-
-                    uint32 dispelMask = SpellInfo::GetDispelMask(DISPEL_ALL);
-                    Unit::AuraApplicationMap& Auras = unitTarget->GetAppliedAuras();
-                    for (Unit::AuraApplicationMap::iterator iter = Auras.begin(); iter != Auras.end();)
-                    {
-                        // remove all harmful spells on you...
-                        SpellInfo const* spell = iter->second->GetBase()->GetSpellInfo();
-
-                        // Pounce Bleed shouldn't be removed by Cloak of Shadows.
-                        if (spell->GetAllEffectsMechanicMask() & (1ULL << MECHANIC_BLEED))
-                            return;
-
-                        bool dmgClassNone = false;
-                        if (spell->DmgClass == SPELL_DAMAGE_CLASS_NONE && spell->SpellFamilyName == SPELLFAMILY_GENERIC)
-                            for (uint8 i = EFFECT_0; i < MAX_SPELL_EFFECTS; ++i)
-                            {
-                                if ((iter->second->GetEffectMask() & (1 << i)) &&
-                                        spell->Effects[i].ApplyAuraName != SPELL_AURA_PERIODIC_DAMAGE &&
-                                        spell->Effects[i].ApplyAuraName != SPELL_AURA_PERIODIC_TRIGGER_SPELL &&
-                                        spell->Effects[i].ApplyAuraName != SPELL_AURA_DUMMY)
-                                {
-                                    dmgClassNone = false;
-                                    break;
-                                }
-                                dmgClassNone = true;
-                            }
-
-                        if ((spell->DmgClass == SPELL_DAMAGE_CLASS_MAGIC || (spell->GetDispelMask() & dispelMask) || dmgClassNone) &&
-                                // ignore positive and passive auras
-                                !iter->second->IsPositive() && !iter->second->GetBase()->IsPassive() &&
-                                // Xinef: Ignore NPC spells having INVULNERABILITY attribute
-                                (!spell->HasAttribute(SPELL_ATTR0_NO_IMMUNITIES) || spell->SpellFamilyName != SPELLFAMILY_GENERIC))
-                        {
-                            unitCaster->RemoveAura(iter);
-                        }
-                        else
-                            ++iter;
-                    }
                     return;
                 }
         }
@@ -1177,7 +1141,7 @@ void Spell::EffectJumpDest(SpellEffIndex effIndex)
 
         if (Player* player = unitCaster->ToPlayer())
         {
-            player->SetCanTeleport(true);
+            player->GetMovementMgr().SetCanTeleport(true);
         }
 
         if (unitCaster->IsPlayer())
@@ -1200,7 +1164,7 @@ void Spell::EffectJumpDest(SpellEffIndex effIndex)
 
     if (Player* player = unitCaster->ToPlayer())
     {
-        player->SetCanTeleport(true);
+        player->GetMovementMgr().SetCanTeleport(true);
     }
     unitCaster->GetMotionMaster()->MoveJump(x, y, z, speedXY, speedZ);
 
@@ -1262,7 +1226,7 @@ void Spell::EffectTeleportUnits(SpellEffIndex /*effIndex*/)
                 uint32 mapid = destTarget->GetMapId();
                 float x, y, z, orientation;
                 destTarget->GetPosition(x, y, z, orientation);
-                target->TeleportTo(mapid, x, y, z, orientation, TELE_TO_GM_MODE); // skip PlayerCannotEnter check
+                target->GetMovementMgr().TeleportTo(mapid, x, y, z, orientation, TELE_TO_GM_MODE); // skip PlayerCannotEnter check
             }
             return;
     }
@@ -1297,7 +1261,7 @@ void Spell::EffectTeleportUnits(SpellEffIndex /*effIndex*/)
         }
     }
     else if (unitTarget->IsPlayer())
-        unitTarget->ToPlayer()->TeleportTo(mapid, x, y, z, orientation, unitTarget == m_caster ? TELE_TO_SPELL : 0);
+        unitTarget->ToPlayer()->GetMovementMgr().TeleportTo(mapid, x, y, z, orientation, unitTarget == m_caster ? TELE_TO_SPELL : 0);
     else
     {
         LOG_ERROR("spells.effect", "Spell::EffectTeleportUnits - spellId {} attempted to teleport creature to a different map.", m_spellInfo->Id);
@@ -1456,7 +1420,8 @@ void Spell::EffectPowerDrain(SpellEffIndex effIndex)
 
         int32 gain = int32(newDamage * gainMultiplier);
 
-        unitCaster->EnergizeBySpell(unitCaster, m_spellInfo->Id, gain, PowerType);
+        // No energize log: the power drain log below already shows the gain
+        unitCaster->EnergizeBySpell(unitCaster, m_spellInfo->Id, gain, PowerType, false);
     }
     ExecuteLogEffectTakeTargetPower(effIndex, unitTarget, PowerType, newDamage, gainMultiplier);
 }
@@ -1499,7 +1464,7 @@ void Spell::EffectSendEvent(SpellEffIndex effIndex)
     else if (InstanceScript* instanceScript = m_caster->GetInstanceScript())    // needed in case Player is the caster
         instanceScript->ProcessEvent(target, m_spellInfo->Effects[effIndex].MiscValue);
 
-    m_caster->GetMap()->ScriptsStart(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
+    m_caster->GetMap()->TriggerEvent(m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
 }
 
 void Spell::EffectPowerBurn(SpellEffIndex effIndex)
@@ -1737,7 +1702,7 @@ void Spell::EffectHealthLeech(SpellEffIndex  effIndex)
     //}
 }
 
-void Spell::DoCreateItem(uint8 /*effIndex*/, uint32 itemId)
+void Spell::DoCreateItem(uint8 /*effIndex*/, uint32 itemId, uint32* createdItemId)
 {
     Unit* unitCaster = m_caster->ToUnit();
     if (!unitTarget)
@@ -1852,6 +1817,9 @@ void Spell::DoCreateItem(uint8 /*effIndex*/, uint32 itemId)
             return;
         }
 
+        if (createdItemId)
+            *createdItemId = newitemid;
+
         // set the "Crafted by ..." property of the item
         if (unitCaster && unitCaster->IsPlayer() && pItem->GetTemplate()->HasSignature())
             pItem->SetGuidValue(ITEM_FIELD_CREATOR, player->GetGUID());
@@ -1886,14 +1854,13 @@ void Spell::EffectCreateItem2(SpellEffIndex effIndex)
 
     Player* player = unitTarget->ToPlayer();
     if (!player)
-    {
         return;
-    }
 
     uint32 itemId = m_spellInfo->Effects[effIndex].ItemType;
+    uint32 createdItemId = 0;
 
     if (itemId)
-        DoCreateItem(effIndex, itemId);
+        DoCreateItem(effIndex, itemId, &createdItemId);
 
     // special case: fake item replaced by generate using spell_loot_template
     if (m_spellInfo->IsLootCrafting())
@@ -1906,14 +1873,19 @@ void Spell::EffectCreateItem2(SpellEffIndex effIndex)
             // remove reagent
             uint32 count = 1;
             player->DestroyItemCount(itemId, count, true);
-
-            // create some random items
-            player->AutoStoreLoot(m_spellInfo->Id, LootTemplates_Spell);
         }
-        else
-            player->AutoStoreLoot(m_spellInfo->Id, LootTemplates_Spell);    // create some random items
+
+        // create some random items
+        std::vector<uint32> storedItems;
+        player->AutoStoreLoot(m_spellInfo->Id, LootTemplates_Spell, false, nullptr, &storedItems);
+        for (uint32 storedItemId : storedItems)
+            ExecuteLogEffectCreateItem(effIndex, storedItemId);
+
+        if (!itemId)
+            player->UpdateCraftSkill(m_spellInfo->Id);
     }
-    /// @todo: ExecuteLogEffectCreateItem(i, m_spellInfo->Effects[i].ItemType);
+    else if (createdItemId)
+        ExecuteLogEffectCreateItem(effIndex, createdItemId);
 }
 
 void Spell::EffectCreateRandomItem(SpellEffIndex /*effIndex*/)
@@ -2352,7 +2324,9 @@ void Spell::EffectSummonChangeItem(SpellEffIndex effIndex)
 
     for (uint8 j = PERM_ENCHANTMENT_SLOT; j <= TEMP_ENCHANTMENT_SLOT; ++j)
         if (m_CastItem->GetEnchantmentId(EnchantmentSlot(j)))
-            pNewItem->SetEnchantment(EnchantmentSlot(j), m_CastItem->GetEnchantmentId(EnchantmentSlot(j)), m_CastItem->GetEnchantmentDuration(EnchantmentSlot(j)), m_CastItem->GetEnchantmentCharges(EnchantmentSlot(j)));
+            pNewItem->SetEnchantment(EnchantmentSlot(j), m_CastItem->GetEnchantmentId(EnchantmentSlot(j)),
+                m_CastItem->GetEnchantmentDuration(EnchantmentSlot(j)),
+                m_CastItem->GetEnchantmentCharges(EnchantmentSlot(j)), player->GetGUID());
 
     if (m_CastItem->GetUInt32Value(ITEM_FIELD_DURABILITY) < m_CastItem->GetUInt32Value(ITEM_FIELD_MAXDURABILITY))
     {
@@ -2403,20 +2377,23 @@ void Spell::EffectSummonChangeItem(SpellEffIndex effIndex)
     {
         uint16 dest;
 
-        player->DestroyItem(m_CastItem->GetBagSlot(), m_CastItem->GetSlot(), true);
+        uint8 slot = m_CastItem->GetSlot();
+        player->DestroyItem(m_CastItem->GetBagSlot(), slot, true);
 
-        uint8 msg = player->CanEquipItem(m_CastItem->GetSlot(), dest, pNewItem, true);
+        // prevent crash at access and unexpected charges counting with item update queue corrupt
+        if (m_CastItem == m_targets.GetItemTarget())
+            m_targets.SetItemTarget(nullptr);
 
-        if (msg == EQUIP_ERR_OK || msg == EQUIP_ERR_CANT_DO_RIGHT_NOW)
+        m_CastItem = nullptr;
+        m_castItemGUID.Clear();
+
+        uint8 msg = player->CanEquipItem(slot, dest, pNewItem, true);
+
+        // the old item is already gone and the new one only takes its place
+        if (msg == EQUIP_ERR_OK || msg == EQUIP_ERR_CANT_DO_RIGHT_NOW || msg == EQUIP_ERR_SHAPESHIFT_FORM_CANNOT_EQUIP)
         {
-            if (msg == EQUIP_ERR_CANT_DO_RIGHT_NOW) dest = EQUIPMENT_SLOT_MAINHAND;
-
-            // prevent crash at access and unexpected charges counting with item update queue corrupt
-            if (m_CastItem == m_targets.GetItemTarget())
-                m_targets.SetItemTarget(nullptr);
-
-            m_CastItem = nullptr;
-            m_castItemGUID.Clear();
+            if (msg != EQUIP_ERR_OK)
+                dest = pos;
 
             player->EquipItem(dest, pNewItem, true);
             player->AutoUnequipOffhandIfNeed();
@@ -2516,24 +2493,67 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
             break;
     }
 
+    auto summonWild = [&]()
+    {
+        float radius = m_spellInfo->Effects[effIndex].CalcRadius();
+
+        TempSummonType summonType = (duration <= 0) ? TEMPSUMMON_DEAD_DESPAWN : TEMPSUMMON_TIMED_DESPAWN;
+
+        WorldObject* summoner = caster;
+        if (Unit* unitSummoner = summoner->ToUnit())
+            if (unitSummoner->IsPet())
+                if (Unit* owner = unitSummoner->GetOwner())
+                    summoner = owner;
+
+        for (uint32 count = 0; count < numSummons; ++count)
+        {
+            Position pos;
+            if (count == 0)
+                pos = *destTarget;
+            else
+                // randomize position for multiple summons
+                pos = caster->GetRandomPoint(*destTarget, radius);
+
+            summon = summoner->SummonCreature(entry, pos, summonType, duration, 0, nullptr, personalSpawn);
+            if (!summon)
+                continue;
+
+            summon->SetTempSummonType(summonType);
+
+            if (properties->Category == SUMMON_CATEGORY_ALLY)
+            {
+                summon->SetOwnerGUID(summoner->GetGUID());
+                summon->SetFaction(summoner->GetFaction());
+            }
+
+            ExecuteLogEffectSummonObject(effIndex, summon);
+        }
+    };
+
     switch (properties->Category)
     {
         case SUMMON_CATEGORY_WILD:
         case SUMMON_CATEGORY_ALLY:
         case SUMMON_CATEGORY_UNK:
-            if (properties->Flags & 512)
+        {
+            bool const guardian = (properties->Flags & 512) || properties->Type == SUMMON_TYPE_PET ||
+                properties->Type == SUMMON_TYPE_GUARDIAN || properties->Type == SUMMON_TYPE_GUARDIAN2 ||
+                properties->Type == SUMMON_TYPE_MINION;
+            if (guardian)
             {
+                // A guardian needs a unit to follow, which a gameobject without an owner, such as a Land Mine, lacks
+                if (!unitCaster && m_caster->IsGameObject())
+                {
+                    summonWild();
+                    return;
+                }
+
                 SummonGuardian(effIndex, entry, properties, numSummons, personalSpawn);
                 break;
             }
+
             switch (properties->Type)
             {
-                case SUMMON_TYPE_PET:
-                case SUMMON_TYPE_GUARDIAN:
-                case SUMMON_TYPE_GUARDIAN2:
-                case SUMMON_TYPE_MINION:
-                    SummonGuardian(effIndex, entry, properties, numSummons, personalSpawn);
-                    break;
                 // Summons a vehicle, but doesn't force anyone to enter it (see SUMMON_CATEGORY_VEHICLE)
                 case SUMMON_TYPE_VEHICLE:
                 case SUMMON_TYPE_VEHICLE2:
@@ -2600,44 +2620,11 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
                         break;
                     }
                 default:
-                    {
-                        float radius = m_spellInfo->Effects[effIndex].CalcRadius();
-
-                        TempSummonType summonType = (duration <= 0) ? TEMPSUMMON_DEAD_DESPAWN : TEMPSUMMON_TIMED_DESPAWN;
-
-                        WorldObject* summoner = caster;
-                        if (Unit* unitSummoner = summoner->ToUnit())
-                            if (unitSummoner->IsPet())
-                                if (Unit* owner = unitSummoner->GetOwner())
-                                    summoner = owner;
-
-                        for (uint32 count = 0; count < numSummons; ++count)
-                        {
-                            Position pos;
-                            if (count == 0)
-                                pos = *destTarget;
-                            else
-                                // randomize position for multiple summons
-                                pos = caster->GetRandomPoint(*destTarget, radius);
-
-                            summon = summoner->SummonCreature(entry, pos, summonType, duration, 0, nullptr, personalSpawn);
-                            if (!summon)
-                                continue;
-
-                            summon->SetTempSummonType(summonType);
-
-                            if (properties->Category == SUMMON_CATEGORY_ALLY)
-                            {
-                                summon->SetOwnerGUID(summoner->GetGUID());
-                                summon->SetFaction(summoner->GetFaction());
-                            }
-
-                            ExecuteLogEffectSummonObject(effIndex, summon);
-                        }
-                        return;
-                    }
+                    summonWild();
+                    return;
             }//switch
             break;
+        }
         case SUMMON_CATEGORY_PET:
             // Xinef: SummonGuardian function can summon a few npcs of same type, remove old summons with same entry here
             if (m_originalCaster)
@@ -2822,8 +2809,9 @@ void Spell::EffectDispel(SpellEffIndex effIndex)
     for (DispelChargesList::iterator itr = success_list.begin(); itr != success_list.end(); ++itr)
     {
         // Send dispelled spell info
+        AuraApplication const* aurApp = itr->first->GetApplicationOfTarget(unitTarget->GetGUID());
         dataSuccess << uint32(itr->first->GetId());              // Spell Id
-        dataSuccess << uint8(0);                        // 0 - dispelled !=0 cleansed
+        dataSuccess << uint8(aurApp && !aurApp->IsPositive());   // 0 - buff dispelled, 1 - debuff cleansed
         unitTarget->RemoveAurasDueToSpellByDispel(itr->first->GetId(), m_spellInfo->Id, itr->first->GetCasterGUID(), unitCaster, itr->second);
     }
     unitCaster->SendMessageToSet(&dataSuccess, true);
@@ -3315,9 +3303,12 @@ void Spell::EffectEnchantItemTmp(SpellEffIndex effIndex)
             item_owner->GetName(), itemTarget->GetTemplate()->Name1, itemTarget->GetEntry());
     }
 
-    item_owner->RemoveTradeableItem(itemTarget);
-    itemTarget->SetNotRefundable(item_owner);
-    itemTarget->ClearSoulboundTradeable(item_owner);
+    // The client warns that trading ends only for an enchant that binds the item, and it keeps offering the refund
+    if (pEnchant->slot & ENCHANTMENT_CAN_SOULBOUND)
+    {
+        item_owner->RemoveTradeableItem(itemTarget);
+        itemTarget->ClearSoulboundTradeable(item_owner);
+    }
 }
 
 void Spell::EffectTameCreature(SpellEffIndex /*effIndex*/)
@@ -3435,7 +3426,9 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
 
             OldSummon->SetHealth(OldSummon->GetMaxHealth());
             OldSummon->SetPower(OldSummon->getPowerType(), OldSummon->GetMaxPower(OldSummon->getPowerType()));
-            OldSummon->GetSpellHistory()->ResetAllCooldowns();
+            if (OldSummon->HasSpellHistory())
+                OldSummon->GetSpellHistory()->ResetAllCooldowns();
+
             Unit::AuraApplicationMap& myAuras = OldSummon->GetAppliedAuras();
             for (Unit::AuraApplicationMap::iterator i = myAuras.begin(); i != myAuras.end();)
             {
@@ -3445,6 +3438,8 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
                 else
                     ++i;
             }
+
+            ExecuteLogEffectSummonObject(effIndex, OldSummon);
             return;
         }
 
@@ -3458,7 +3453,12 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
     owner->GetClosePoint(x, y, z, owner->GetObjectSize());
     Pet* pet = owner->SummonPet(petentry, x, y, z, owner->GetOrientation(), SUMMON_PET);
     if (!pet)
+    {
+        if (Pet* loadedPet = owner->GetPet())
+            ExecuteLogEffectSummonObject(effIndex, loadedPet);
+
         return;
+    }
 
     if (unitCaster->IsCreature())
     {
@@ -3473,7 +3473,9 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
     // Reset cooldowns
     if (!owner->IsClass(CLASS_HUNTER, CLASS_CONTEXT_PET))
     {
-        pet->GetSpellHistory()->ResetAllCooldowns();
+        if (pet->HasSpellHistory())
+            pet->GetSpellHistory()->ResetAllCooldowns();
+
         owner->PetSpellInitialize();
     }
 
@@ -3482,12 +3484,7 @@ void Spell::EffectSummonPet(SpellEffIndex effIndex)
     // pet should have full health
     pet->SetHealth(pet->GetMaxHealth());
 
-    // generate new name for summon pet
-    std::string new_name = sObjectMgr->GeneratePetName(petentry);
-    if (!new_name.empty())
-        pet->SetName(new_name);
-
-    // ExecuteLogEffectSummonObject(effectInfo->EffectIndex, pet);
+    ExecuteLogEffectSummonObject(effIndex, pet);
 }
 
 void Spell::EffectLearnPetSpell(SpellEffIndex effIndex)
@@ -3681,9 +3678,6 @@ void Spell::EffectWeaponDmg(SpellEffIndex effIndex)
                 // Stormstrike
                 if (AuraEffect* aurEff = unitCaster->IsScriptOverriden(m_spellInfo, 5634))
                     unitCaster->CastSpell(unitCaster, 38430, true, nullptr, aurEff);
-                // Lava lash damage increased by Flametongue weapon
-                if (unitCaster->GetAuraEffect(SPELL_AURA_DUMMY, SPELLFAMILY_SHAMAN, 688, EFFECT_0))
-                    AddPct(totalDamagePercentMod, 25.0f);
                 break;
             }
         case SPELLFAMILY_DRUID:
@@ -3814,7 +3808,18 @@ void Spell::EffectWeaponDmg(SpellEffIndex effIndex)
     }
 
     bool const isPhysical = (m_spellSchoolMask & SPELL_SCHOOL_MASK_NORMAL);
-    if (isPhysical && (fixed_bonus || spell_bonus))
+    // Non-physical spells skip the weapon TOTAL_PCT, which also holds physical %-done auras,
+    // so they take only its off-hand part: the 50% penalty and off-hand damage auras
+    float nonPhysicalOffHandPct = 1.0f;
+    if (!isPhysical && m_attackType == OFF_ATTACK)
+    {
+        nonPhysicalOffHandPct = 0.5f * unitCaster->GetTotalAuraMultiplier(SPELL_AURA_MOD_OFFHAND_DAMAGE_PCT, [unitCaster](AuraEffect const* aurEff)
+        {
+            return unitCaster->CheckAttackFitToAuraRequirement(OFF_ATTACK, aurEff);
+        });
+    }
+
+    if (fixed_bonus || spell_bonus)
     {
         UnitMods unitMod;
         switch (m_attackType)
@@ -3833,7 +3838,7 @@ void Spell::EffectWeaponDmg(SpellEffIndex effIndex)
             unitMod = UNIT_MOD_DAMAGE_RANGED;
             break;
         }
-        float weapon_total_pct = unitCaster->GetPctModifierValue(unitMod, TOTAL_PCT);
+        float weapon_total_pct = isPhysical ? unitCaster->GetPctModifierValue(unitMod, TOTAL_PCT) : nonPhysicalOffHandPct;
         fixed_bonus = int32(fixed_bonus * weapon_total_pct);
         spell_bonus = int32(spell_bonus * weapon_total_pct);
     }
@@ -3849,6 +3854,8 @@ void Spell::EffectWeaponDmg(SpellEffIndex effIndex)
     {
         weaponDamage = unitCaster->CalculateDamage(m_attackType, normalized, isPhysical);
     }
+
+    weaponDamage = int32(weaponDamage * nonPhysicalOffHandPct);
 
     // Sequence is important
     for (int j = 0; j < MAX_SPELL_EFFECTS; ++j)
@@ -3944,7 +3951,8 @@ void Spell::EffectHealMaxHealth(SpellEffIndex /*effIndex*/)
 
 void Spell::EffectInterruptCast(SpellEffIndex effIndex)
 {
-    if (effectHandleMode != SPELL_EFFECT_HANDLE_LAUNCH_TARGET)
+    // a batched interrupt lands with the rest of its batch, not at the cast
+    if (effectHandleMode != (_batched ? SPELL_EFFECT_HANDLE_HIT_TARGET : SPELL_EFFECT_HANDLE_LAUNCH_TARGET))
         return;
 
     if (!unitTarget || !unitTarget->IsAlive())
@@ -3965,13 +3973,23 @@ void Spell::EffectInterruptCast(SpellEffIndex effIndex)
                     && ((i == CURRENT_GENERIC_SPELL && curSpellInfo->InterruptFlags & SPELL_INTERRUPT_FLAG_INTERRUPT)
                         || (i == CURRENT_CHANNELED_SPELL && curSpellInfo->ChannelInterruptFlags & CHANNEL_INTERRUPT_FLAG_INTERRUPT)))
             {
-                if (m_originalCaster)
+                bool const lockSchool = m_originalCaster;
+                int32 duration = 0;
+                if (lockSchool)
                 {
-                    int32 duration = m_originalCaster->ModSpellDuration(m_spellInfo, unitTarget, m_originalCaster->CalcSpellDuration(m_spellInfo), false, 1 << effIndex);
-                    unitTarget->GetSpellHistory()->LockSpellSchool(curSpellInfo->GetSchoolMask(), duration/*spellInfo->GetDuration()*/);
+                    duration = m_originalCaster->ModSpellDuration(m_spellInfo, unitTarget,
+                        m_originalCaster->CalcSpellDuration(m_spellInfo), false, 1 << effIndex);
+                    // creature scripts ask for the lock while the interrupt runs
+                    unitTarget->GetSpellHistory()->SetSchoolLockout(curSpellInfo->GetSchoolMask(), duration);
                 }
+
                 ExecuteLogEffectInterruptCast(effIndex, unitTarget, curSpellInfo->Id);
                 unitTarget->InterruptSpell(CurrentSpellTypes(i), false);
+
+                // after the interrupt: it makes the client drop the cooldown of a spell with an event cooldown, and for
+                // a channel it resets the one here too
+                if (lockSchool)
+                    unitTarget->GetSpellHistory()->LockSpellSchool(curSpellInfo->GetSchoolMask(), duration);
             }
         }
     }
@@ -4242,8 +4260,7 @@ void Spell::EffectSanctuary(SpellEffIndex /*effIndex*/)
     else
     {
         // in dungeons (or for nonplayers), reset this unit on all enemies' threat lists
-        for (auto const& pair : unitTarget->GetThreatMgr().GetThreatenedByMeList())
-            pair.second->ScaleThreat(0.0f);
+        unitTarget->GetThreatMgr().ResetAllMyThreatOnOthers();
     }
 
     UnitList targets;
@@ -4279,6 +4296,9 @@ void Spell::EffectSanctuary(SpellEffIndex /*effIndex*/)
             }
         }
     }
+
+    // hits of its own that wait for the spell batch would put it back in combat
+    unitTarget->DropBatchedHostileHits();
 
     // Xinef: Set last sanctuary time
     unitTarget->m_lastSanctuaryTime = GameTime::GetGameTimeMS().count();
@@ -4317,21 +4337,6 @@ void Spell::EffectDuel(SpellEffIndex effIndex)
     // caster or target already have requested duel
     if (caster->duel || target->duel || !target->GetSocial() || target->GetSocial()->HasIgnore(caster->GetGUID()))
         return;
-
-    // Players can only fight a duel in zones with this flag
-    AreaTableEntry const* casterAreaEntry = sAreaTableStore.LookupEntry(caster->GetAreaId());
-    if (casterAreaEntry && !(casterAreaEntry->flags & AREA_FLAG_ALLOW_DUELS))
-    {
-        SendCastResult(SPELL_FAILED_NO_DUELING);            // Dueling isn't allowed here
-        return;
-    }
-
-    AreaTableEntry const* targetAreaEntry = sAreaTableStore.LookupEntry(target->GetAreaId());
-    if (targetAreaEntry && !(targetAreaEntry->flags & AREA_FLAG_ALLOW_DUELS))
-    {
-        SendCastResult(SPELL_FAILED_NO_DUELING);            // Dueling isn't allowed here
-        return;
-    }
 
     //CREATE DUEL FLAG OBJECT
     uint32 gameobject_id = m_spellInfo->Effects[effIndex].MiscValue;
@@ -4448,10 +4453,7 @@ void Spell::EffectSummonPlayer(SpellEffIndex /*effIndex*/)
     if (unitTarget->HasAura(23445))
         return;
 
-    float x, y, z;
-    unitCaster->GetPosition(x, y, z);
-
-    player->SetSummonPoint(unitCaster->GetMapId(), x, y, z);
+    player->GetMovementMgr().SetSummonPoint(unitCaster);
 
     WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
     data << unitCaster->GetGUID();                                // summoner guid
@@ -4900,7 +4902,9 @@ void Spell::EffectResurrect(SpellEffIndex effIndex)
 
     ExecuteLogEffectResurrect(effIndex, target);
 
-    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(), unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana);
+    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(),
+        unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana,
+        !m_spellInfo->HasAttribute(SPELL_ATTR3_NO_RES_TIMER));
     SendResurrectRequest(target);
 }
 
@@ -5157,6 +5161,10 @@ void Spell::EffectSkinning(SpellEffIndex /*effIndex*/)
 
     uint32 skill = creature->GetCreatureTemplate()->GetRequiredLootSkill();
 
+    // close an old loot window now: if it's of this corpse, closing it in SendLoot would remove the flag set below
+    if (ObjectGuid lootGuid = unitCaster->ToPlayer()->GetLootGUID())
+        unitCaster->ToPlayer()->GetSession()->DoLootRelease(lootGuid);
+
     creature->RemoveUnitFlag(UNIT_FLAG_SKINNABLE);
     creature->SetDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
     unitCaster->ToPlayer()->SendLoot(creature->GetGUID(), LOOT_SKINNING);
@@ -5175,6 +5183,14 @@ void Spell::EffectCharge(SpellEffIndex /*effIndex*/)
     if (!unitCaster)
         return;
 
+    if (effectHandleMode == SPELL_EFFECT_HANDLE_LAUNCH)
+    {
+        if (m_spellInfo->SpellFamilyName == SPELLFAMILY_WARRIOR && unitCaster->IsScriptOverriden(m_spellInfo, 6953))
+            unitCaster->RemoveMovementImpairingAuras(true);
+
+        return;
+    }
+
     if (effectHandleMode == SPELL_EFFECT_HANDLE_LAUNCH_TARGET)
     {
         if (!unitTarget)
@@ -5185,7 +5201,7 @@ void Spell::EffectCharge(SpellEffIndex /*effIndex*/)
         if (player)
         {
             // charge changes fall time
-            player->SetFallInformation(GameTime::GetGameTime().count(), unitCaster->GetPositionZ());
+            player->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), unitCaster->GetPositionZ());
 
             if (!m_spellInfo->HasAttribute(SPELL_ATTR0_CANCELS_AUTO_ATTACK_COMBAT) && !m_spellInfo->IsPositive() && unitCaster->GetTarget() == unitTarget->GetGUID())
             {
@@ -5267,9 +5283,9 @@ void Spell::EffectKnockBack(SpellEffIndex effIndex)
     if (unitTarget->HasUnitState(UNIT_STATE_ROOT))
         return;
 
-    // Instantly interrupt non melee spells being casted
+    // Instantly interrupt non melee spells being casted; a batched spell already cast still lands
     if (unitTarget->IsNonMeleeSpellCast(true))
-        unitTarget->InterruptNonMeleeSpells(true);
+        unitTarget->InterruptNonMeleeSpells(true, 0, true, false, false);
 
     float ratio = 0.1f;
     float speedxy = float(m_spellInfo->Effects[effIndex].MiscValue) * ratio;
@@ -5339,7 +5355,7 @@ void Spell::EffectLeapBack(SpellEffIndex effIndex)
 
     // xinef: changes fall time
     if (unitCaster->IsPlayer())
-        unitCaster->ToPlayer()->SetFallInformation(GameTime::GetGameTime().count(), unitCaster->GetPositionZ());
+        unitCaster->ToPlayer()->GetMovementMgr().SetFallInformation(GameTime::GetGameTime().count(), unitCaster->GetPositionZ());
 }
 
 void Spell::EffectQuestClear(SpellEffIndex effIndex)
@@ -5797,7 +5813,7 @@ void Spell::EffectTransmitted(SpellEffIndex effIndex)
 
     if (Player* player = unitCaster->ToPlayer())
     {
-        player->SetCanTeleport(true);
+        player->GetMovementMgr().SetCanTeleport(true);
     }
 }
 
@@ -5932,24 +5948,17 @@ void Spell::EffectStealBeneficialBuff(SpellEffIndex effIndex)
     for (Unit::AuraMap::const_iterator itr = auras.begin(); itr != auras.end(); ++itr)
     {
         Aura* aura = itr->second;
-        AuraApplication* aurApp = aura->GetApplicationOfTarget(unitTarget->GetGUID());
-        if (!aurApp)
+        AuraApplication const* aurApp = aura->GetApplicationOfTarget(unitTarget->GetGUID());
+        if (!aurApp || !aurApp->CanBeDispelled(dispelMask, true))
             continue;
 
-        if ((aura->GetSpellInfo()->GetDispelMask()) & dispelMask)
-        {
-            // Need check for passive? this
-            if (!aurApp->IsPositive() || aura->IsPassive() || aura->GetSpellInfo()->HasAttribute(SPELL_ATTR4_CANNOT_BE_STOLEN))
-                continue;
-
-            // The charges / stack amounts don't count towards the total number of auras that can be dispelled.
-            // Ie: A dispel on a target with 5 stacks of Winters Chill and a Polymorph has 1 / (1 + 1) -> 50% chance to dispell
-            // Polymorph instead of 1 / (5 + 1) -> 16%.
-            bool dispel_charges = aura->GetSpellInfo()->HasAttribute(SPELL_ATTR7_DISPEL_REMOVES_CHARGES);
-            uint8 charges = dispel_charges ? aura->GetCharges() : aura->GetStackAmount();
-            if (charges > 0)
-                steal_list.push_back(std::make_pair(aura, charges));
-        }
+        // The charges / stack amounts don't count towards the total number of auras that can be dispelled.
+        // Ie: A dispel on a target with 5 stacks of Winters Chill and a Polymorph has 1 / (1 + 1) -> 50% chance to
+        // dispel Polymorph instead of 1 / (5 + 1) -> 16%.
+        bool dispel_charges = aura->GetSpellInfo()->HasAttribute(SPELL_ATTR7_DISPEL_REMOVES_CHARGES);
+        uint8 charges = dispel_charges ? aura->GetCharges() : aura->GetStackAmount();
+        if (charges > 0)
+            steal_list.push_back(std::make_pair(aura, charges));
     }
 
     if (steal_list.empty())
@@ -6092,6 +6101,7 @@ void Spell::EffectQuestStart(SpellEffIndex effIndex)
         if (quest->IsAutoAccept() && player->CanAddQuest(quest, false))
             player->AddQuestAndCheckCompletion(quest, player);
 
+        player->SetQuestOffer(player->GetGUID(), quest->GetQuestId());
         player->PlayerTalkClass->SendQuestGiverQuestDetails(quest, player->GetGUID(), true);
     }
 }
@@ -6168,8 +6178,6 @@ void Spell::EffectActivateRune(SpellEffIndex effIndex)
         }
     }
 
-    // is needed to push through to the client that the rune is active
-    //player->ResyncRunes(MAX_RUNES);
     unitCaster->CastSpell(unitCaster, 47804, true);
 }
 
@@ -6284,7 +6292,7 @@ void Spell::EffectGameObjectRepair(SpellEffIndex /*effIndex*/)
     if (!unitCaster)
         return;
 
-    gameObjTarget->ModifyHealth(damage, unitCaster);
+    gameObjTarget->ModifyHealth(damage, unitCaster, GetSpellInfo()->Id);
 }
 
 void Spell::EffectGameObjectSetDestructionState(SpellEffIndex effIndex)
@@ -6306,9 +6314,7 @@ void Spell::SummonGuardian(uint32 i, uint32 entry, SummonPropertiesEntry const* 
     if (!caster)
         return;
 
-    if (caster->IsTotem())
-        caster = caster->ToTotem()->GetOwner();
-    else if (caster->IsPet())
+    if (caster->IsPet())
         if (Unit* owner = caster->GetOwner())
             caster = owner;
 
@@ -6457,6 +6463,10 @@ void Spell::EffectRenamePet(SpellEffIndex /*effIndex*/)
         return;
 
     unitTarget->SetByteFlag(UNIT_FIELD_BYTES_2, 2, UNIT_CAN_BE_RENAMED);
+
+    // Opens the window for the new name
+    if (Player* owner = unitTarget->ToPet()->GetOwner())
+        owner->SendDirectMessage(WorldPackets::Pet::PetRenameable().Write());
 }
 
 void Spell::EffectPlayMusic(SpellEffIndex effIndex)
@@ -6711,9 +6721,7 @@ void Spell::EffectSummonRaFFriend(SpellEffIndex  /*effIndex*/)
         return;
     }
 
-    float x, y, z;
-    unitCaster->GetPosition(x, y, z);
-    unitTarget->ToPlayer()->SetSummonPoint(unitCaster->GetMapId(), x, y, z);
+    player->GetMovementMgr().SetSummonPoint(unitCaster);
     WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
     data << unitCaster->GetGUID();
     data << uint32(unitCaster->GetZoneId());

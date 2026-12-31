@@ -17,14 +17,16 @@
 
 #include "AccountMgr.h"
 #include "BattlefieldMgr.h"
-#include "RBAC.h"
 #include "Battleground.h"
 #include "BattlegroundMgr.h"
 #include "CharacterPackets.h"
 #include "Chat.h"
 #include "Common.h"
-#include "DBCEnums.h"
+#include "Corpse.h"
 #include "DatabaseEnv.h"
+#include "DBCEnums.h"
+#include "DBCStores.h"
+#include "DBCStructure.h"
 #include "GameObjectAI.h"
 #include "GameTime.h"
 #include "GossipDef.h"
@@ -35,26 +37,33 @@
 #include "Language.h"
 #include "Log.h"
 #include "LootMgr.h"
+#include "Map.h"
 #include "MapMgr.h"
 #include "MiscPackets.h"
+#include "MoveSpline.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "OutdoorPvP.h"
 #include "Pet.h"
+#include "PetPackets.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
+#include "RBAC.h"
 #include "ScriptMgr.h"
 #include "SocialMgr.h"
 #include "Spell.h"
+#include "Unit.h"
 #include "Vehicle.h"
 #include "WhoListCacheMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <algorithm>
+#include <vector>
 #include <zlib.h>
-
-#include "Corpse.h"
 
 void WorldSession::HandleRepopRequestOpcode(WorldPacket& recv_data)
 {
@@ -97,7 +106,9 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
 
     recv_data >> guid >> menuId >> gossipListId;
 
-    if (!_player->PlayerTalkClass->GetGossipMenu().GetItem(gossipListId))
+    GossipMenu const& gossipMenu = _player->PlayerTalkClass->GetGossipMenu();
+    GossipMenuItem const* gossipItem = gossipMenu.GetItem(gossipListId);
+    if (!gossipItem)
     {
         recv_data.rfinish();
         return;
@@ -107,10 +118,14 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
         recv_data >> code;
 
     // Prevent cheating on C++ scripted menus
-    if (_player->PlayerTalkClass->GetGossipMenu().GetSenderGUID() != guid)
+    if (gossipMenu.GetSenderGUID() != guid)
     {
         return;
     }
+
+    // The client sends the id of the last menu it was sent
+    if (menuId != gossipMenu.GetMenuId())
+        return;
 
     Creature* unit = nullptr;
     GameObject* go = nullptr;
@@ -127,9 +142,10 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
     else if (guid.IsGameObject())
     {
         go = _player->GetMap()->GetGameObject(guid);
-        if (!go)
+        if (!go || !go->isSpawned() || !_player->CanUseGameObjectNow() || !go->IsWithinDistInMap(_player))
         {
-            LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - GameObject ({}) not found.", guid.ToString());
+            LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - GameObject ({}) not found or you can't interact with it.", guid.ToString());
+            _player->PlayerTalkClass->SendCloseGossip();
             return;
         }
     }
@@ -144,7 +160,7 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
     }
     else if (guid.IsPlayer())
     {
-        if (guid != _player->GetGUID() || menuId != _player->PlayerTalkClass->GetGossipMenu().GetMenuId())
+        if (guid != _player->GetGUID())
         {
             //LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - {} not found.", guid.ToString());
             return;
@@ -153,6 +169,14 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
     else
     {
         LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - unsupported GUID type for {}.", guid.ToString());
+        return;
+    }
+
+    // Refuse an option the player can't pay for before any AI or script acts on it
+    if (!_player->HasEnoughMoney(gossipItem->BoxMoney))
+    {
+        _player->SendBuyError(BUY_ERR_NOT_ENOUGHT_MONEY, nullptr, 0, 0);
+        _player->PlayerTalkClass->SendCloseGossip();
         return;
     }
 
@@ -170,13 +194,18 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
         _player->PlayerTalkClass->SendCloseGossip();
         return;
     }
+    uint32 const gossipSendCount = _player->PlayerTalkClass->GetGossipSendCount();
+
     if (!code.empty())
     {
         if (unit)
         {
             unit->AI()->sGossipSelectCode(_player, menuId, gossipListId, code.c_str());
             if (!sScriptMgr->OnGossipSelectCode(_player, unit, _player->PlayerTalkClass->GetGossipOptionSender(gossipListId), _player->PlayerTalkClass->GetGossipOptionAction(gossipListId), code.c_str()))
-                _player->OnGossipSelect(unit, gossipListId, menuId);
+            {
+                if (_player->PlayerTalkClass->GetGossipSendCount() == gossipSendCount)
+                    _player->OnGossipSelect(unit, gossipListId, menuId);
+            }
         }
         else if (go)
         {
@@ -198,13 +227,19 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
         {
             unit->AI()->sGossipSelect(_player, menuId, gossipListId);
             if (!sScriptMgr->OnGossipSelect(_player, unit, _player->PlayerTalkClass->GetGossipOptionSender(gossipListId), _player->PlayerTalkClass->GetGossipOptionAction(gossipListId)))
-                _player->OnGossipSelect(unit, gossipListId, menuId);
+            {
+                if (_player->PlayerTalkClass->GetGossipSendCount() == gossipSendCount)
+                    _player->OnGossipSelect(unit, gossipListId, menuId);
+            }
         }
         else if (go)
         {
             go->AI()->GossipSelect(_player, menuId, gossipListId);
             if (!sScriptMgr->OnGossipSelect(_player, go, _player->PlayerTalkClass->GetGossipOptionSender(gossipListId), _player->PlayerTalkClass->GetGossipOptionAction(gossipListId)))
-                _player->OnGossipSelect(go, gossipListId, menuId);
+            {
+                if (_player->PlayerTalkClass->GetGossipSendCount() == gossipSendCount)
+                    _player->OnGossipSelect(go, gossipListId, menuId);
+            }
         }
         else if (item)
         {
@@ -256,16 +291,19 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
     LOG_DEBUG("network.who", "Minlvl {}, maxlvl {}, name {}, guild {}, racemask {}, classmask {}, zones {}, strings {}",
         levelMin, levelMax, packetPlayerName, packetGuildName, racemask, classmask, zonesCount, strCount);
 
-    std::wstring str[4];                                    // 4 is client limit
+    std::vector<std::wstring> words;
+    words.reserve(strCount);
     for (uint32 i = 0; i < strCount; ++i)
     {
         std::string temp;
-        recvData >> temp;                                   // user entered string, it used as universal search pattern(guild+player name)?
+        recvData >> temp;                                   // user entered string, used as universal search pattern
 
-        if (!Utf8toWStr(temp, str[i]))
+        std::wstring word;
+        if (!Utf8toWStr(temp, word) || word.empty())
             continue;
 
-        wstrToLower(str[i]);
+        wstrToLower(word);
+        words.push_back(std::move(word));
 
         LOG_DEBUG("network.who", "String {}: {}", i, temp);
     }
@@ -283,26 +321,59 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
     if (levelMax >= MAX_LEVEL)
         levelMax = STRONG_MAX_LEVEL;
 
-    uint32 team = _player->GetTeamId();
-    uint32 gmLevelInWhoList = sWorld->getIntConfig(CONFIG_GM_LEVEL_IN_WHO_LIST);
+    uint32 const team = _player->GetTeamId();
+    uint32 const gmLevelInWhoList = sWorld->getIntConfig(CONFIG_GM_LEVEL_IN_WHO_LIST);
+    uint32 const maxWhoListReturn = sWorld->getIntConfig(CONFIG_MAX_WHO_LIST_RETURN);
+    bool const allowTwoSideWhoList = HasPermission(rbac::RBAC_PERM_TWO_SIDE_WHO_LIST);
+    bool const seeAllSecLevels = HasPermission(rbac::RBAC_PERM_WHO_SEE_ALL_SEC_LEVELS);
+    AccountTypes const security = GetSecurity();
+    bool const isPlayerAccount = AccountMgr::IsPlayerAccount(security);
+    ObjectGuid const playerGuid = _player->GetGUID();
     uint32 displaycount = 0;
 
-    WorldPacket data(SMSG_WHO, 50);     // guess size
+    LocaleConstant dbcLocale = GetSessionDbcLocale();
+    std::vector<std::wstring> raceNames;
+    std::vector<std::wstring> classNames;
+    if (!words.empty())
+    {
+        raceNames.resize(sChrRacesStore.GetNumRows());
+        for (uint32 id = 0; id < sChrRacesStore.GetNumRows(); ++id)
+        {
+            if (ChrRacesEntry const* raceEntry = sChrRacesStore.LookupEntry(id))
+            {
+                if (raceEntry->name[dbcLocale] && Utf8toWStr(raceEntry->name[dbcLocale], raceNames[id]))
+                    wstrToLower(raceNames[id]);
+            }
+        }
+
+        classNames.resize(sChrClassesStore.GetNumRows());
+        for (uint32 id = 0; id < sChrClassesStore.GetNumRows(); ++id)
+        {
+            if (ChrClassesEntry const* classEntry = sChrClassesStore.LookupEntry(id))
+            {
+                if (classEntry->name[dbcLocale] && Utf8toWStr(classEntry->name[dbcLocale], classNames[id]))
+                    wstrToLower(classNames[id]);
+            }
+        }
+    }
+
+    WhoListInfoVector const& whoList = sWhoListCacheMgr->GetWhoList();
+    WorldPacket data(SMSG_WHO, 8 + std::min<std::size_t>(maxWhoListReturn, whoList.size()) * 24);
     data << uint32(matchCount);         // placeholder, count of players matching criteria
     data << uint32(displaycount);       // placeholder, count of players displayed
 
-    for (auto const& target : sWhoListCacheMgr->GetWhoList())
+    for (auto const& target : whoList)
     {
-        if (target.GetTeamId() != team && !HasPermission(rbac::RBAC_PERM_TWO_SIDE_WHO_LIST))
+        if (target.GetTeamId() != team && !allowTwoSideWhoList)
             continue;
 
         // player can see MODERATOR, GAME MASTER, ADMINISTRATOR only if CONFIG_GM_IN_WHO_LIST
-        if (!HasPermission(rbac::RBAC_PERM_WHO_SEE_ALL_SEC_LEVELS) && target.GetSecurity() > AccountTypes(gmLevelInWhoList))
+        if (!seeAllSecLevels && target.GetSecurity() > AccountTypes(gmLevelInWhoList))
             continue;
 
         // check if target is globally visible for player
-        if ((_player->GetGUID() != target.GetGuid() && !target.IsVisible()) &&
-            (AccountMgr::IsPlayerAccount(_player->GetSession()->GetSecurity()) || target.GetSecurity() > _player->GetSession()->GetSecurity()))
+        if ((playerGuid != target.GetGuid() && !target.IsVisible()) &&
+            (isPlayerAccount || target.GetSecurity() > security))
         {
             continue;
         }
@@ -360,37 +431,38 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
             continue;
         }
 
-        std::string aname;
-        if (AreaTableEntry const* areaEntry = sAreaTableStore.LookupEntry(playerZoneId))
+        if (!words.empty())
         {
-            aname = areaEntry->area_name[GetSessionDbcLocale()];
-        }
-
-        bool s_show = true;
-        for (uint32 i = 0; i < strCount; ++i)
-        {
-            if (!str[i].empty())
+            std::wstring wZoneName;
+            if (AreaTableEntry const* areaEntry = sAreaTableStore.LookupEntry(playerZoneId))
             {
-                if (wideguildname.find(str[i]) != std::wstring::npos ||
-                    wideplayername.find(str[i]) != std::wstring::npos ||
-                    Utf8FitTo(aname, str[i]))
+                if (areaEntry->area_name[dbcLocale] && Utf8toWStr(areaEntry->area_name[dbcLocale], wZoneName))
+                    wstrToLower(wZoneName);
+            }
+
+            std::wstring const* wRaceName = race < raceNames.size() ? &raceNames[race] : nullptr;
+            std::wstring const* wClassName = class_ < classNames.size() ? &classNames[class_] : nullptr;
+
+            bool matchesAllWords = true;
+            for (std::wstring const& word : words)
+            {
+                if (wideguildname.find(word) == std::wstring::npos &&
+                    wideplayername.find(word) == std::wstring::npos &&
+                    wZoneName.find(word) == std::wstring::npos &&
+                    (!wRaceName || wRaceName->find(word) == std::wstring::npos) &&
+                    (!wClassName || wClassName->find(word) == std::wstring::npos))
                 {
-                    s_show = true;
+                    matchesAllWords = false;
                     break;
                 }
-
-                s_show = false;
             }
+
+            if (!matchesAllWords)
+                continue;
         }
 
-        if (!s_show)
-        {
-            continue;
-        }
-
-        // 49 is maximum player count sent to client - can be overridden
-        // through config, but is unstable
-        if ((matchCount++) >= sWorld->getIntConfig(CONFIG_MAX_WHO_LIST_RETURN))
+        // The client displays at most 50 players
+        if ((matchCount++) >= maxWhoListReturn)
         {
             continue;
         }
@@ -413,6 +485,20 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
     LOG_DEBUG("network", "WORLD: Send SMSG_WHO Message");
 }
 
+void WorldSession::ReleaseLogoutHold()
+{
+    if (!GetPlayer()->HasUnitState(UNIT_STATE_LOGOUT_TIMER))
+        return;
+
+    GetPlayer()->SetRooted(false, true, true);
+
+    if (GetPlayer()->getStandState() == UNIT_STAND_STATE_SIT)
+        GetPlayer()->SetStandState(UNIT_STAND_STATE_STAND);
+
+    if (!GetPlayer()->HasUnitState(UNIT_STATE_STUNNED))
+        GetPlayer()->RemoveUnitFlag(UNIT_FLAG_STUNNED);
+}
+
 void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequest& /*logoutRequest*/)
 {
     LOG_DEBUG("network", "WORLD: Recvd CMSG_LOGOUT_REQUEST Message, security - {}", GetSecurity());
@@ -423,8 +509,9 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
     bool instantLogout = (HasPermission(rbac::RBAC_PERM_INSTANT_LOGOUT)
                           || (GetPlayer()->HasPlayerFlag(PLAYER_FLAGS_RESTING) && !GetPlayer()->IsInCombat())) || GetPlayer()->IsInFlight();
 
+    AreaTableEntry const* area = sAreaTableStore.LookupEntry(GetPlayer()->GetAreaId());
     bool preventAfkSanctuaryLogout = sWorld->getIntConfig(CONFIG_AFK_PREVENT_LOGOUT) == 1
-                                     && GetPlayer()->isAFK() && sAreaTableStore.LookupEntry(GetPlayer()->GetAreaId())->IsSanctuary();
+                                     && GetPlayer()->isAFK() && area && area->IsSanctuary();
 
     bool preventAfkLogout = ((sWorld->getIntConfig(CONFIG_AFK_PREVENT_LOGOUT) == 2) || HasAccountFlag(ACCOUNT_FLAG_NOKICK))
                             && GetPlayer()->isAFK();
@@ -448,6 +535,7 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
     if (reason)
     {
         SetLogoutStartTime(0);
+        ReleaseLogoutHold();
         return;
     }
 
@@ -458,13 +546,11 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
         return;
     }
 
-    // not set flags if player can't free move to prevent lost state at logout cancel
-    if (GetPlayer()->CanFreeMove())
+    // Hold the player for the whole countdown. A root or stun of now can end before it
+    if (!GetPlayer()->HasUnitState(UNIT_STATE_LOGOUT_TIMER))
     {
-        if (GetPlayer()->getStandState() == UNIT_STAND_STATE_STAND)
-        {
+        if (GetPlayer()->CanFreeMove() && GetPlayer()->getStandState() == UNIT_STAND_STATE_STAND)
             GetPlayer()->SetStandState(UNIT_STAND_STATE_SIT);
-        }
 
         GetPlayer()->SetRooted(true, true, true);
         GetPlayer()->SetUnitFlag(UNIT_FLAG_STUNNED);
@@ -487,14 +573,7 @@ void WorldSession::HandleLogoutCancelOpcode(WorldPackets::Character::LogoutCance
 
     SendPacket(WorldPackets::Character::LogoutCancelAck().Write());
 
-    // not remove flags if can't free move - its not set in Logout request code.
-    if (GetPlayer()->CanFreeMove())
-    {
-        GetPlayer()->SetRooted(false, true, true);
-
-        GetPlayer()->SetStandState(UNIT_STAND_STATE_STAND);
-        GetPlayer()->RemoveUnitFlag(UNIT_FLAG_STUNNED);
-    }
+    ReleaseLogoutHold();
 }
 
 void WorldSession::HandleTogglePvP(WorldPacket& recv_data)
@@ -581,9 +660,7 @@ void WorldSession::HandleLoadActionsSwitchSpec(PreparedQueryResult result)
     if (!GetPlayer())
         return;
 
-    if (result)
-        GetPlayer()->_LoadActions(result);
-
+    GetPlayer()->_LoadActions(result);
     GetPlayer()->SendActionButtons(1);
 }
 
@@ -685,6 +762,12 @@ void WorldSession::HandleResurrectResponseOpcode(WorldPacket& recv_data)
     if (!GetPlayer()->isResurrectRequestedBy(guid))
         return;
 
+    if (GetPlayer()->HasResurrectRequestTimer() && !GetPlayer()->InArena() && GetPlayer()->HasCorpseReclaimDelay())
+    {
+        GetPlayer()->clearResurrectRequestData();
+        return;
+    }
+
     GetPlayer()->ResurectUsingRequestData();
 }
 
@@ -741,7 +824,7 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket& recv_data)
         {
             if (player->HasByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP))
             {
-                player->RemoveByteFlag(UNIT_FIELD_BYTES_2, 1, UNIT_BYTE2_FLAG_FFA_PVP);
+                player->SetPvPStateFlag(UNIT_BYTE2_FLAG_FFA_PVP, false);
                 sScriptMgr->OnPlayerFfaPvpStateUpdate(player, false);
 
             }
@@ -800,11 +883,11 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket& recv_data)
 
         if (Group* group = player->GetGroup())
             if (group->isLFGGroup() && player->GetMap()->IsDungeon())
-                teleported = player->TeleportToEntryPoint();
+                teleported = player->GetMovementMgr().TeleportToEntryPoint();
     }
 
     if (!teleported)
-        player->TeleportTo(at->target_mapId, at->target_X, at->target_Y, at->target_Z, at->target_Orientation, TELE_TO_NOT_LEAVE_TRANSPORT);
+        player->GetMovementMgr().TeleportTo(at->target_mapId, at->target_X, at->target_Y, at->target_Z, at->target_Orientation, TELE_TO_NOT_LEAVE_TRANSPORT);
 }
 
 void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
@@ -817,9 +900,18 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (type >= NUM_ACCOUNT_DATA_TYPES)
         return;
 
+    AccountDataType const dataType = AccountDataType(type);
+    TimePoint const now = GameTime::Now();
+    if (IsAccountDataUploadThrottled(dataType, now))
+    {
+        recv_data.rfinish();
+        return;
+    }
+
     if (decompressedSize == 0)                               // erase
     {
-        SetAccountData(AccountDataType(type), 0, "");
+        RecordAccountDataUpload(dataType, now);
+        SetAccountData(dataType, timestamp, "");
 
         WorldPacket data(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE, 4 + 4);
         data << uint32(type);
@@ -832,7 +924,9 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (decompressedSize > 0xFFFF)
     {
         recv_data.rfinish();                   // unnneded warning spam in this case
-        LOG_ERROR("network.opcode", "UAD: Account data packet too big, size {}", decompressedSize);
+        if (ShouldLogRejectedPacket())
+            LOG_ERROR("network.opcode", "UAD: Account data packet too big, size {}", decompressedSize);
+
         return;
     }
 
@@ -843,7 +937,9 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     if (uncompress(dest.contents(), &realSize, recv_data.contents() + recv_data.rpos(), recv_data.size() - recv_data.rpos()) != Z_OK)
     {
         recv_data.rfinish();                   // unnneded warning spam in this case
-        LOG_ERROR("network.opcode", "UAD: Failed to decompress account data");
+        if (ShouldLogRejectedPacket())
+            LOG_ERROR("network.opcode", "UAD: Failed to decompress account data");
+
         return;
     }
 
@@ -852,7 +948,8 @@ void WorldSession::HandleUpdateAccountData(WorldPacket& recv_data)
     std::string adata;
     dest >> adata;
 
-    SetAccountData(AccountDataType(type), timestamp, adata);
+    RecordAccountDataUpload(dataType, now);
+    SetAccountData(dataType, timestamp, adata);
 
     WorldPacket data(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE, 4 + 4);
     data << uint32(type);
@@ -874,7 +971,7 @@ void WorldSession::HandleRequestAccountData(WorldPacket& recv_data)
 
     uint32 size = adata->Data.size();
 
-    uLongf destSize = compressBound(size);
+    uLongf destSize = size ? compressBound(size) : 0;
 
     ByteBuffer dest;
     dest.resize(destSize);
@@ -1048,32 +1145,20 @@ void WorldSession::HandleInspectHonorStatsOpcode(WorldPacket& recv_data)
     SendPacket(&data);
 }
 
-void WorldSession::HandleWorldTeleportOpcode(WorldPacket& recv_data)
+void WorldSession::HandleWorldTeleportOpcode(WorldPackets::Misc::WorldTeleport& packet)
 {
-    uint32 time;
-    uint32 mapid;
-    float PositionX;
-    float PositionY;
-    float PositionZ;
-    float Orientation;
-
-    recv_data >> time;                                      // time in m.sec.
-    recv_data >> mapid;
-    recv_data >> PositionX;
-    recv_data >> PositionY;
-    recv_data >> PositionZ;
-    recv_data >> Orientation;                               // o (3.141593 = 180 degrees)
-
     if (GetPlayer()->IsInFlight())
     {
         LOG_DEBUG("network", "Player '{}' ({}) in flight, ignore worldport command.", GetPlayer()->GetName(), GetPlayer()->GetGUID().ToString());
         return;
     }
 
-    LOG_DEBUG("network", "CMSG_WORLD_TELEPORT: Player = {}, Time = {}, map = {}, x = {}, y = {}, z = {}, o = {}", GetPlayer()->GetName(), time, mapid, PositionX, PositionY, PositionZ, Orientation);
+    LOG_DEBUG("network", "CMSG_WORLD_TELEPORT: Player = {}, Time = {}, map = {}, x = {}, y = {}, z = {}, o = {}",
+        GetPlayer()->GetName(), packet.Time, packet.MapID,
+        packet.PositionX, packet.PositionY, packet.PositionZ, packet.Orientation);
 
     if (HasPermission(rbac::RBAC_PERM_OPCODE_WORLD_TELEPORT))
-        GetPlayer()->TeleportTo(mapid, PositionX, PositionY, PositionZ, Orientation);
+        GetPlayer()->GetMovementMgr().TeleportTo(packet.MapID, packet.PositionX, packet.PositionY, packet.PositionZ, packet.Orientation);
     else
         ChatHandler(this).SendNotification(LANG_PERMISSION_DENIED);
 }
@@ -1148,7 +1233,9 @@ void WorldSession::HandleComplainOpcode(WorldPackets::Misc::Complain& packet)
     // Complaint Received message
     SendPacket(WorldPackets::Misc::ComplainResult().Write());
 
-    if (sWorld->getBoolConfig(CONFIG_LOGSPAMREPORTS))
+    if (sWorld->getBoolConfig(CONFIG_LOGSPAMREPORTS)
+        && packet.SpamType <= 1
+        && TryRecordComplaint(packet.SpamType, packet.SpammerGuid))
     {
         CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_SPAM_REPORT);
 
@@ -1158,7 +1245,7 @@ void WorldSession::HandleComplainOpcode(WorldPackets::Misc::Complain& packet)
         stmt->SetData(3, packet.MailIdOrMessageType);
         stmt->SetData(4, packet.ChannelId);
         stmt->SetData(5, packet.SecondsSinceMessage);
-        stmt->SetData(6, packet.Description);
+        stmt->SetData(6, TruncateComplaintDescription(packet.Description));
         stmt->SetData(7, GameTime::GetGameTime().count());
 
         CharacterDatabase.Execute(stmt);
@@ -1280,6 +1367,12 @@ void WorldSession::HandleSetDungeonDifficultyOpcode(WorldPackets::Instance::SetD
     {
         if (group->IsLeader(_player->GetGUID()))
         {
+            if (group->isLFGGroup())
+            {
+                _player->SendDungeonDifficulty(true);
+                return;
+            }
+
             for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
             {
                 Player* groupGuy = itr->GetSource();
@@ -1315,6 +1408,264 @@ void WorldSession::HandleSetDungeonDifficultyOpcode(WorldPackets::Instance::SetD
     }
 }
 
+namespace
+{
+    uint32 CheckDynamicDifficultyPlayer(Player* player)
+    {
+        if (!player->IsInWorld())
+            return WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_PLAYER_BUSY;
+
+        if (InstanceMap* instanceMap = player->GetMap()->ToInstanceMap())
+            if (InstanceScript* instanceScript = instanceMap->GetInstanceScript())
+                if (instanceScript->IsEncounterInProgress())
+                    return WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_ENCOUNTER;
+
+        if (player->IsInCombat() || player->GetVictim())
+            return WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_COMBAT;
+
+        if (!player->IsAlive() || player->m_mover != player || player->IsNonMeleeSpellCast(true)
+            || (!player->GetMotionMaster()->empty()
+                && player->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
+            || !player->movespline->Finalized())
+            return WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_PLAYER_BUSY;
+
+        return 0;
+    }
+}
+
+void WorldSession::SendChangePlayerDifficultyResult(uint32 result, uint32 param /*= 0*/)
+{
+    WorldPackets::Instance::ChangePlayerDifficultyResult packet;
+    packet.Result = result;
+    switch (result)
+    {
+        case WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_SET_HEROIC:
+            packet.Heroic = static_cast<uint8>(param);
+            break;
+        case WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_COOLDOWN:
+        case WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_START:
+            packet.Cooldown = param;
+            break;
+        case WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_MAP_DIFFICULTY:
+            packet.MapDifficultyId = param;
+            break;
+        default:
+            break;
+    }
+
+    SendPacket(packet.Write());
+}
+
+void WorldSession::HandleChangePlayerDifficultyOpcode(WorldPackets::Instance::ChangePlayerDifficulty& packet)
+{
+    LOG_DEBUG("network", "CMSG_CHANGEPLAYER_DIFFICULTY");
+
+    if (packet.Difficulty > 1)
+        return;
+
+    Group* group = _player->GetGroup();
+    if (!group || !group->isRaidGroup() || !group->IsLeader(_player->GetGUID()) || group->isLFGGroup())
+        return;
+
+    if (!_player->FindMap() || !IsSharedDifficultyMap(_player->GetMapId()))
+        return;
+
+    Difficulty const currentDifficulty = _player->GetRaidDifficulty();
+    Difficulty const targetDifficulty = Difficulty((currentDifficulty % 2) + (packet.Difficulty ? 2 : 0));
+    if (targetDifficulty == currentDifficulty)
+        return;
+
+    ChangeGroupRaidDifficulty(group, targetDifficulty, true);
+}
+
+void WorldSession::ChangeGroupRaidDifficulty(Group* group, Difficulty newDifficulty, bool isDynamicRequest)
+{
+    std::set<uint32> foundMaps;
+    std::set<Map*> foundMapsPtr;
+    Map* currMap = nullptr;
+
+    if (uint32 preventionTime = group->GetDifficultyChangePreventionTime())
+    {
+        SendChangePlayerDifficultyResult(WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_COOLDOWN, preventionTime);
+        if (!isDynamicRequest)
+            _player->SendRaidDifficulty(true);
+
+        return;
+    }
+
+    for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* groupGuy = itr->GetSource();
+        if (!groupGuy)
+            continue;
+
+        if (!groupGuy->IsInWorld())
+        {
+            if (isDynamicRequest)
+                SendChangePlayerDifficultyResult(WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_PLAYER_BUSY);
+            else
+                _player->SendRaidDifficulty(true);
+
+            return;
+        }
+
+        if (IsSharedDifficultyMap(groupGuy->GetMap()->GetId())
+            && (uint32(newDifficulty % 2) == uint32(_player->GetRaidDifficulty() % 2)) && group->isRaidGroup())
+        {
+            if (!currMap)
+                currMap = groupGuy->GetMap();
+
+            foundMaps.insert(groupGuy->GetMap()->GetId());
+            foundMapsPtr.insert(groupGuy->GetMap());
+            if (foundMaps.size() > 1 || foundMapsPtr.size() > 1)
+            {
+                if (!isDynamicRequest)
+                    _player->SendRaidDifficulty(true);
+
+                return;
+            }
+
+            if (uint32 failResult = CheckDynamicDifficultyPlayer(groupGuy))
+            {
+                SendChangePlayerDifficultyResult(failResult);
+                if (!isDynamicRequest)
+                    _player->SendRaidDifficulty(true);
+
+                return;
+            }
+
+            InstanceMap* instanceMap = groupGuy->GetMap()->ToInstanceMap();
+            if (!instanceMap || !instanceMap->GetInstanceScript())
+            {
+                if (!isDynamicRequest)
+                    _player->SendRaidDifficulty(true);
+
+                return;
+            }
+
+            if (!groupGuy->Satisfy(sObjectMgr->GetAccessRequirement(groupGuy->GetMap()->GetId(), newDifficulty),
+                                   groupGuy->GetMap()->GetId(), false))
+            {
+                if (MapDifficulty const* mapDiff = GetMapDifficultyData(groupGuy->GetMap()->GetId(), newDifficulty))
+                    if (mapDiff->id && mapDiff->hasErrorMessage)
+                        SendChangePlayerDifficultyResult(
+                            WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_MAP_DIFFICULTY, mapDiff->id);
+
+                if (!isDynamicRequest)
+                    _player->SendRaidDifficulty(true);
+
+                return;
+            }
+        }
+        else if (groupGuy->GetGUID() == _player->GetGUID() ? groupGuy->GetMap()->IsDungeon()
+                                                           : groupGuy->GetMap()->IsRaid())
+        {
+            if (!isDynamicRequest)
+                _player->SendRaidDifficulty(true);
+
+            return;
+        }
+    }
+
+    std::map<Player*, Position> playerTeleport;
+    // handle here all players in the instance that are not in the group
+    if (currMap)
+    {
+        for (Map::PlayerList::const_iterator itr = currMap->GetPlayers().begin();
+             itr != currMap->GetPlayers().end(); ++itr)
+        {
+            if (Player* p = itr->GetSource())
+            {
+                if (p->GetGroup() != group)
+                {
+                    if (uint32 failResult = CheckDynamicDifficultyPlayer(p))
+                    {
+                        SendChangePlayerDifficultyResult(failResult);
+                        if (!isDynamicRequest)
+                            _player->SendRaidDifficulty(true);
+
+                        return;
+                    }
+
+                    InstanceMap* instanceMap = p->GetMap()->ToInstanceMap();
+                    if (!instanceMap || !instanceMap->GetInstanceScript())
+                    {
+                        if (!isDynamicRequest)
+                            _player->SendRaidDifficulty(true);
+
+                        return;
+                    }
+
+                    playerTeleport[p];
+                }
+            }
+        }
+    }
+
+    Map* homeMap571 = nullptr;
+    Map* homeMap0 = nullptr;
+    if (currMap)
+    {
+        homeMap571 = sMapMgr->CreateMap(MAP_NORTHREND, nullptr);
+        homeMap0 = sMapMgr->CreateMap(MAP_EASTERN_KINGDOMS, nullptr);
+        ASSERT(homeMap0 && homeMap571);
+    }
+
+    for (std::map<Player*, Position>::iterator itr = playerTeleport.begin(); itr != playerTeleport.end(); ++itr)
+    {
+        Player* p = itr->first;
+        Map* oldMap = p->GetMap();
+        oldMap->RemovePlayerFromMap(p, false);
+        p->ResetMap();
+        oldMap->AfterPlayerUnlinkFromMap();
+        p->SetMap(homeMap0);
+        p->Relocate(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!p->GetMovementMgr().TeleportTo(MAP_NORTHREND, 5790.20f, 2071.36f, 636.07f, 3.60f))
+            p->GetSession()->KickPlayer("HandleSetRaidDifficultyOpcode 1");
+    }
+
+    if (!currMap) // pussywizard: don't reset if changing ICC/RS difficulty while inside
+        group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true, _player);
+
+    group->SetRaidDifficulty(newDifficulty);
+    group->SetDifficultyChangePrevention(DIFFICULTY_PREVENTION_CHANGE_RECENTLY_CHANGED);
+
+    uint32 const cooldown = group->GetDifficultyChangePreventionTime();
+    playerTeleport.clear();
+    for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* groupGuy = itr->GetSource();
+        if (!groupGuy)
+            continue;
+
+        if (IsSharedDifficultyMap(groupGuy->GetMap()->GetId()))
+        {
+            groupGuy->GetSession()->SendChangePlayerDifficultyResult(
+                WorldPackets::Instance::DIFFICULTY_CHANGE_RESULT_START, cooldown);
+            groupGuy->SetPendingDynamicDifficultyChange(true);
+
+            float x, y, z, o;
+            groupGuy->GetPosition(x, y, z, o);
+            Map* oldMap = groupGuy->GetMap();
+            oldMap->RemovePlayerFromMap(groupGuy, false);
+            groupGuy->ResetMap();
+            oldMap->AfterPlayerUnlinkFromMap();
+            groupGuy->SetMap(homeMap571);
+            groupGuy->Relocate(5790.20f, 2071.36f, 636.07f, 3.60f);
+            Position dest = { x, y, z + 0.1f, o };
+            playerTeleport[groupGuy] = dest;
+        }
+    }
+
+    for (std::map<Player*, Position>::iterator itr = playerTeleport.begin(); itr != playerTeleport.end(); ++itr)
+    {
+        itr->first->SetRaidDifficulty(newDifficulty); // needed for teleport not to fail
+        if (!itr->first->GetMovementMgr().TeleportTo(*(foundMaps.begin()), itr->second.GetPositionX(), itr->second.GetPositionY(),
+                                                     itr->second.GetPositionZ(), itr->second.GetOrientation()))
+            itr->first->GetSession()->KickPlayer("HandleSetRaidDifficultyOpcode 2");
+    }
+}
+
 void WorldSession::HandleSetRaidDifficultyOpcode(WorldPackets::Instance::SetRaidDifficultyClient& packet)
 {
     LOG_DEBUG("network", "MSG_SET_RAID_DIFFICULTY");
@@ -1330,143 +1681,32 @@ void WorldSession::HandleSetRaidDifficultyOpcode(WorldPackets::Instance::SetRaid
     {
         if (group->IsLeader(_player->GetGUID()))
         {
-            std::set<uint32> foundMaps;
-            std::set<Map*> foundMapsPtr;
-            Map* currMap = nullptr;
-
-            if (uint32 preventionTime = group->GetDifficultyChangePreventionTime())
+            if (group->isLFGGroup())
             {
-                switch (group->GetDifficultyChangePreventionReason())
-                {
-                    case DIFFICULTY_PREVENTION_CHANGE_BOSS_KILLED:
-                        ChatHandler(this).PSendSysMessage("Raid was in combat recently and may not change difficulty again for {} sec.", preventionTime);
-                        break;
-                    case DIFFICULTY_PREVENTION_CHANGE_RECENTLY_CHANGED:
-                    default:
-                        ChatHandler(this).PSendSysMessage("Raid difficulty has changed recently, and may not change again for {} sec.", preventionTime);
-                        break;
-                }
-
-                _player->SendRaidDifficulty(group != nullptr);
+                _player->SendRaidDifficulty(true);
                 return;
             }
 
-            for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+            // Inside dynamic-difficulty raids (or while completing a dynamic switch teleport) the client sends
+            // CMSG_CHANGEPLAYER_DIFFICULTY first; only resync the local difficulty without starting another request.
+            if (_player->HasPendingDynamicDifficultyChange()
+                || (_player->FindMap() && _player->GetMap()->GetEntry()->IsDynamicDifficultyMap()))
             {
-                Player* groupGuy = itr->GetSource();
-                if (!groupGuy)
-                    continue;
-
-                if (!groupGuy->IsInWorld())
-                {
-                    _player->SendRaidDifficulty(group != nullptr);
-                    return;
-                }
-
-                if (IsSharedDifficultyMap(groupGuy->GetMap()->GetId()) && (uint32(packet.Mode % 2) == uint32(_player->GetRaidDifficulty() % 2)) && group->isRaidGroup())
-                {
-                    if (!currMap)
-                        currMap = groupGuy->GetMap();
-                    foundMaps.insert(groupGuy->GetMap()->GetId());
-                    foundMapsPtr.insert(groupGuy->GetMap());
-                    if (foundMaps.size() > 1 || foundMapsPtr.size() > 1)
-                    {
-                        _player->SendRaidDifficulty(group != nullptr);
-                        return;
-                    }
-
-                    if (!groupGuy->IsAlive() || groupGuy->IsInCombat() || groupGuy->GetVictim() || groupGuy->m_mover != groupGuy || groupGuy->IsNonMeleeSpellCast(true) || (!groupGuy->GetMotionMaster()->empty() && groupGuy->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
-                            || !groupGuy->movespline->Finalized() || !groupGuy->GetMap()->ToInstanceMap() || !groupGuy->GetMap()->ToInstanceMap()->GetInstanceScript() || groupGuy->GetMap()->ToInstanceMap()->GetInstanceScript()->IsEncounterInProgress()
-                            || !groupGuy->Satisfy(sObjectMgr->GetAccessRequirement(groupGuy->GetMap()->GetId(), Difficulty(packet.Mode)), groupGuy->GetMap()->GetId(), false))
-                    {
-                        _player->SendRaidDifficulty(group != nullptr);
-                        return;
-                    }
-                }
-                else if (groupGuy->GetGUID() == _player->GetGUID() ? groupGuy->GetMap()->IsDungeon() : groupGuy->GetMap()->IsRaid())
-                {
-                    _player->SendRaidDifficulty(group != nullptr);
-                    return;
-                }
+                _player->SendRaidDifficulty(false);
+                return;
             }
 
-            Map* homeMap571 = sMapMgr->CreateMap(MAP_NORTHREND, nullptr);
-            Map* homeMap0 = sMapMgr->CreateMap(MAP_EASTERN_KINGDOMS, nullptr);
-            ASSERT(homeMap0 && homeMap571);
-
-            std::map<Player*, Position> playerTeleport;
-            // handle here all players in the instance that are not in the group
-            if (currMap)
-                for (Map::PlayerList::const_iterator itr = currMap->GetPlayers().begin(); itr != currMap->GetPlayers().end(); ++itr)
-                    if (Player* p = itr->GetSource())
-                        if (p->GetGroup() != group)
-                        {
-                            if (!p->IsInWorld() || !p->IsAlive() || p->IsInCombat() || p->GetVictim() || p->m_mover != p || p->IsNonMeleeSpellCast(true) || (!p->GetMotionMaster()->empty() && p->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
-                                    || !p->movespline->Finalized() || !p->GetMap()->ToInstanceMap() || !p->GetMap()->ToInstanceMap()->GetInstanceScript() || p->GetMap()->ToInstanceMap()->GetInstanceScript()->IsEncounterInProgress())
-                            {
-                                _player->SendRaidDifficulty(group != nullptr);
-                                return;
-                            }
-                            playerTeleport[p];
-                        }
-            for (std::map<Player*, Position>::iterator itr = playerTeleport.begin(); itr != playerTeleport.end(); ++itr)
-            {
-                Player* p = itr->first;
-                Map* oldMap = p->GetMap();
-                oldMap->RemovePlayerFromMap(p, false);
-                p->ResetMap();
-                oldMap->AfterPlayerUnlinkFromMap();
-                p->SetMap(homeMap0);
-                p->Relocate(0.0f, 0.0f, 0.0f, 0.0f);
-                if (!p->TeleportTo(MAP_NORTHREND, 5790.20f, 2071.36f, 636.07f, 3.60f))
-                    p->GetSession()->KickPlayer("HandleSetRaidDifficultyOpcode 1");
-            }
-
-            bool anyoneInside = false;
-            playerTeleport.clear();
-            for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
-            {
-                Player* groupGuy = itr->GetSource();
-                if (!groupGuy)
-                    continue;
-
-                if (IsSharedDifficultyMap(groupGuy->GetMap()->GetId()))
-                {
-                    anyoneInside = true;
-
-                    float x, y, z, o;
-                    groupGuy->GetPosition(x, y, z, o);
-                    Map* oldMap = groupGuy->GetMap();
-                    oldMap->RemovePlayerFromMap(groupGuy, false);
-                    groupGuy->ResetMap();
-                    oldMap->AfterPlayerUnlinkFromMap();
-                    groupGuy->SetMap(homeMap571);
-                    groupGuy->Relocate(5790.20f, 2071.36f, 636.07f, 3.60f);
-                    Position dest = {x, y, z + 0.1f, o};
-                    playerTeleport[groupGuy] = dest;
-                }
-            }
-
-            if (!anyoneInside) // pussywizard: don't reset if changing ICC/RS difficulty while inside
-                group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true, _player);
-            group->SetRaidDifficulty(Difficulty(packet.Mode));
-            group->SetDifficultyChangePrevention(DIFFICULTY_PREVENTION_CHANGE_RECENTLY_CHANGED);
-
-            for (std::map<Player*, Position>::iterator itr = playerTeleport.begin(); itr != playerTeleport.end(); ++itr)
-            {
-                itr->first->SetRaidDifficulty(Difficulty(packet.Mode)); // needed for teleport not to fail
-                if (!itr->first->TeleportTo(*(foundMaps.begin()), itr->second.GetPositionX(), itr->second.GetPositionY(), itr->second.GetPositionZ(), itr->second.GetOrientation()))
-                    itr->first->GetSession()->KickPlayer("HandleSetRaidDifficultyOpcode 2");
-            }
+            ChangeGroupRaidDifficulty(group, Difficulty(packet.Mode), false);
         }
     }
     else
     {
         if (_player->FindMap() && _player->FindMap()->IsDungeon())
         {
-            _player->SendRaidDifficulty(group != nullptr);
+            _player->SendRaidDifficulty(false);
             return;
         }
+
         Player::ResetInstances(_player->GetGUID(), INSTANCE_RESET_CHANGE_DIFFICULTY, true);
         _player->SetRaidDifficulty(Difficulty(packet.Mode));
     }
@@ -1476,18 +1716,8 @@ void WorldSession::HandleCancelMountAuraOpcode(WorldPacket& /*recv_data*/)
 {
     LOG_DEBUG("network", "WORLD: CMSG_CANCEL_MOUNT_AURA");
 
-    //If player is not mounted, so go out :)
-    if (!_player->IsMounted())                              // not blizz like; no any messages on blizz
-    {
-        ChatHandler(this).SendSysMessage(LANG_CHAR_NON_MOUNTED);
+    if (!_player->IsMounted() || _player->IsInFlight())
         return;
-    }
-
-    if (_player->IsInFlight())                               // not blizz like; no any messages on blizz
-    {
-        ChatHandler(this).SendSysMessage(LANG_YOU_IN_FLIGHT);
-        return;
-    }
 
     _player->Dismount();
     _player->RemoveAurasByType(SPELL_AURA_MOUNTED);
@@ -1510,6 +1740,13 @@ void WorldSession::HandleMoveFlagChangeOpcode(WorldPacket& recv_data)
         return;
     }
 
+    Unit* mover = _player->m_mover;
+    if (!mover || !mover->IsInWorld() || mover->IsDuringRemoveFromWorld() || guid != mover->GetGUID())
+    {
+        recv_data.rfinish(); // prevent warnings spam
+        return;
+    }
+
     recv_data >> counter;
 
     MovementInfo movementInfo;
@@ -1519,38 +1756,44 @@ void WorldSession::HandleMoveFlagChangeOpcode(WorldPacket& recv_data)
     if (opcode != CMSG_MOVE_GRAVITY_DISABLE_ACK && opcode != CMSG_MOVE_GRAVITY_ENABLE_ACK)
         recv_data >> isApplied;
 
-    sScriptMgr->AnticheatSetCanFlybyServer(_player, movementInfo.HasMovementFlag(MOVEMENTFLAG_CAN_FLY));
-
-    Unit* mover = _player->m_mover;
-    Player* plrMover = mover->ToPlayer();
-
-    mover->m_movementInfo.flags = movementInfo.GetMovementFlags();
-
     // old map - async processing, ignore
-    if (counter <= _player->GetMapChangeOrderCounter())
+    if (counter <= _player->GetMovementMgr().GetMapChangeOrderCounter())
         return;
+
+    // Before the movement is processed: an ack whose movement is ignored still answers its change
+    if (_player->GetMovementMgr().GetPendingFlightChange() == counter && opcode == CMSG_MOVE_SET_CAN_FLY_ACK)
+        _player->GetMovementMgr().SetPendingFlightChange(false);
+
+    Opcodes response;
+    uint32 ackFlag;
+
+    switch (recv_data.GetOpcode())
+    {
+        case CMSG_MOVE_HOVER_ACK: response = MSG_MOVE_HOVER; ackFlag = MOVEMENTFLAG_HOVER; break;
+        case CMSG_MOVE_FEATHER_FALL_ACK: response = MSG_MOVE_FEATHER_FALL; ackFlag = MOVEMENTFLAG_FALLING_SLOW; break;
+        case CMSG_MOVE_WATER_WALK_ACK: response = MSG_MOVE_WATER_WALK; ackFlag = MOVEMENTFLAG_WATERWALKING; break;
+        case CMSG_MOVE_SET_CAN_FLY_ACK: response = MSG_MOVE_UPDATE_CAN_FLY; ackFlag = MOVEMENTFLAG_CAN_FLY; break;
+        case CMSG_MOVE_GRAVITY_DISABLE_ACK:
+        case CMSG_MOVE_GRAVITY_ENABLE_ACK:
+            response = MSG_MOVE_GRAVITY_CHNG;
+            ackFlag = MOVEMENTFLAG_DISABLE_GRAVITY;
+            break;
+        default: return;
+    }
+
+    Player* plrMover = mover->ToPlayer();
 
     if (!ProcessMovementInfo(movementInfo, mover, plrMover, recv_data))
     {
         recv_data.rfinish();                     // prevent warnings spam
+        RelayAckDuringTeleport(plrMover, response, movementInfo, ackFlag);
         return;
     }
 
-    if (_player->GetPendingFlightChange() == counter && opcode == CMSG_MOVE_SET_CAN_FLY_ACK)
-        _player->SetPendingFlightChange(false);
+    sScriptMgr->AnticheatSetCanFlybyServer(_player, movementInfo.HasMovementFlag(MOVEMENTFLAG_CAN_FLY));
 
-    Opcodes response;
-
-    switch (recv_data.GetOpcode())
-    {
-        case CMSG_MOVE_HOVER_ACK: response = MSG_MOVE_HOVER; break;
-        case CMSG_MOVE_FEATHER_FALL_ACK: response = MSG_MOVE_FEATHER_FALL; break;
-        case CMSG_MOVE_WATER_WALK_ACK: response = MSG_MOVE_WATER_WALK; break;
-        case CMSG_MOVE_SET_CAN_FLY_ACK: response = MSG_MOVE_UPDATE_CAN_FLY; break;
-        case CMSG_MOVE_GRAVITY_DISABLE_ACK: response = MSG_MOVE_GRAVITY_CHNG; break;
-        case CMSG_MOVE_GRAVITY_ENABLE_ACK: response = MSG_MOVE_GRAVITY_CHNG; break;
-        default: return;
-    }
+    if (!_player->m_mover->HasBroadcastRecipients(_player))
+        return;
 
     WorldPacket data(response, 8);
     WriteMovementInfo(&data, &movementInfo);
@@ -1564,9 +1807,7 @@ void WorldSession::HandleRequestPetInfo(WorldPackets::Pet::RequestPetInfo& /*pac
         recv_data.hexlike();
     */
 
-    if (_player->GetPet())
-        _player->PetSpellInitialize();
-    else if (Unit* charm = _player->GetCharm())
+    if (Unit* charm = _player->GetCharm())
     {
         if (charm->HasUnitState(UNIT_STATE_POSSESSED))
             _player->PossessSpellInitialize();
@@ -1575,6 +1816,11 @@ void WorldSession::HandleRequestPetInfo(WorldPackets::Pet::RequestPetInfo& /*pac
         else
             _player->CharmSpellInitialize();
     }
+    else if (_player->GetPet())
+        _player->PetSpellInitialize();
+    else if (Unit* controlled = _player->GetFirstControlled();
+             controlled && !controlled->IsPet() && controlled->IsControllableGuardian())
+        _player->CharmSpellInitialize();
 }
 
 void WorldSession::HandleSetTaxiBenchmarkOpcode(WorldPacket& recv_data)
@@ -1641,19 +1887,21 @@ void WorldSession::HandleAreaSpiritHealerQueryOpcode(WorldPacket& recv_data)
 {
     LOG_DEBUG("network", "WORLD: CMSG_AREA_SPIRIT_HEALER_QUERY");
 
-    Battleground* bg = _player->GetBattleground();
-
     ObjectGuid guid;
     recv_data >> guid;
+
+    if (!_player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        return;
 
     Creature* unit = GetPlayer()->GetMap()->GetCreature(guid);
     if (!unit)
         return;
 
-    if (!unit->IsSpiritService())                            // it's not spirit service
+    if (!unit->IsSpiritGuide() || !unit->IsFriendlyTo(_player) ||
+        !unit->IsWithinDistInMap(_player, AREA_SPIRIT_HEALER_RANGE))
         return;
 
-    if (bg)
+    if (Battleground* bg = _player->GetBattleground())
         sBattlegroundMgr->SendAreaSpiritHealerQueryOpcode(_player, bg, guid);
 
     if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(_player->GetZoneId()))
@@ -1664,19 +1912,21 @@ void WorldSession::HandleAreaSpiritHealerQueueOpcode(WorldPacket& recv_data)
 {
     LOG_DEBUG("network", "WORLD: CMSG_AREA_SPIRIT_HEALER_QUEUE");
 
-    Battleground* bg = _player->GetBattleground();
-
     ObjectGuid guid;
     recv_data >> guid;
+
+    if (!_player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        return;
 
     Creature* unit = GetPlayer()->GetMap()->GetCreature(guid);
     if (!unit)
         return;
 
-    if (!unit->IsSpiritService())                            // it's not spirit service
+    if (!unit->IsSpiritGuide() || !unit->IsFriendlyTo(_player) ||
+        !unit->IsWithinDistInMap(_player, AREA_SPIRIT_HEALER_RANGE))
         return;
 
-    if (bg)
+    if (Battleground* bg = _player->GetBattleground())
         bg->AddPlayerToResurrectQueue(guid, _player->GetGUID());
 
     if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(_player->GetZoneId()))
@@ -1690,6 +1940,12 @@ void WorldSession::HandleHearthAndResurrect(WorldPacket& /*recv_data*/)
 
     if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(_player->GetZoneId()))
     {
+        if (!_player->IsAlive())
+        {
+            _player->ResurrectPlayer(1.0f);
+            _player->SpawnCorpseBones();
+        }
+
         bf->PlayerAskToLeave(_player);
         return;
     }
@@ -1701,7 +1957,7 @@ void WorldSession::HandleHearthAndResurrect(WorldPacket& /*recv_data*/)
     _player->BuildPlayerRepop();
     _player->ResurrectPlayer(1.0f);
     _player->SpawnCorpseBones();
-    _player->TeleportTo(_player->m_homebindMapId, _player->m_homebindX, _player->m_homebindY, _player->m_homebindZ, _player->GetOrientation());
+    _player->GetMovementMgr().TeleportTo(_player->m_homebindMapId, _player->m_homebindX, _player->m_homebindY, _player->m_homebindZ, _player->GetOrientation());
 }
 
 void WorldSession::HandleInstanceLockResponse(WorldPackets::Instance::InstanceLockResponse& packet)
@@ -1737,13 +1993,46 @@ void WorldSession::HandleUpdateMissileTrajectory(WorldPacket& recvPacket)
     recvPacket >> targetX >> targetY >> targetZ;
     recvPacket >> moveStop;
 
-    Unit* caster = ObjectAccessor::GetUnit(*_player, guid);
-    Spell* spell = caster ? caster->GetCurrentSpell(CURRENT_GENERIC_SPELL) : nullptr;
-    if (!spell || spell->m_spellInfo->Id != spellId || !spell->m_targets.HasDst() || !spell->m_targets.HasSrc())
+    if (!SpellCastTargets::IsValidTrajectory(elevation, speed) ||
+        !Acore::IsValidMapCoord(curX, curY, curZ) || !Acore::IsValidMapCoord(targetX, targetY, targetZ))
     {
         recvPacket.rfinish();
         return;
     }
+
+    Unit* caster = ObjectAccessor::GetUnit(*_player, guid);
+    if (!caster || (caster != _player->m_mover && caster->GetCharmerOrOwnerOrOwnGUID() != _player->GetGUID()))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    constexpr float MAX_TRAJECTORY_LAUNCH_OFFSET = 15.0f;
+    constexpr float MAX_TRAJECTORY_TARGET_RANGE = 300.0f;
+
+    Spell* spell = caster->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!spell || (spell->getState() != SPELL_STATE_PREPARING && spell->getState() != SPELL_STATE_DELAYED) ||
+        spell->m_spellInfo->Id != spellId || !spell->m_targets.HasDst() || !spell->m_targets.HasSrc() ||
+        !spell->m_targets.HasTraj())
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    if (spell->HasUpdatedMissileTrajectory() || spell->HasUpdatedProjectilePosition())
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    if (!caster->IsWithinDist3d(curX, curY, curZ, MAX_TRAJECTORY_LAUNCH_OFFSET) ||
+        !caster->IsWithinDist3d(targetX, targetY, targetZ, MAX_TRAJECTORY_TARGET_RANGE))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    spell->MarkMissileTrajectoryUpdated();
 
     Position pos = *spell->m_targets.GetSrcPos();
     pos.Relocate(curX, curY, curZ);
@@ -1756,11 +2045,9 @@ void WorldSession::HandleUpdateMissileTrajectory(WorldPacket& recvPacket)
     spell->m_targets.SetElevation(elevation);
     spell->m_targets.SetSpeed(speed);
 
+    if (spell->getState() == SPELL_STATE_DELAYED)
+        spell->RecalculateDelayMomentForDst();
+
     if (moveStop)
-    {
-        uint32 opcode;
-        recvPacket >> opcode;
-        recvPacket.SetOpcode(opcode);
-        HandleMovementOpcodes(recvPacket);
-    }
+        HandleEmbeddedMovement(recvPacket);
 }

@@ -18,6 +18,7 @@
 #ifndef ACORE_LOOTITEMSTORAGE_H
 #define ACORE_LOOTITEMSTORAGE_H
 
+#include "DatabaseEnvFwd.h"
 #include "Item.h"
 #include "LootMgr.h"
 #include <list>
@@ -57,16 +58,25 @@ public:
     static LootItemStorage* instance();
 
     void LoadStorageFromDB();
-    void RemoveEntryFromDB(ObjectGuid containerGUID, uint32 itemid, uint32 count, uint32 itemIndex);
+    void RemoveEntryFromDB(ObjectGuid containerGUID, uint32 itemid, uint32 count, uint32 itemIndex, CharacterDatabaseTransaction trans = nullptr);
 
     void AddNewStoredLoot(Loot* loot, Player* player);
     bool LoadStoredLoot(Item* item, Player* player);
+    [[nodiscard]] bool HasStoredLoot(ObjectGuid containerGUID) const;
 
-    void RemoveStoredLootItem(ObjectGuid containerGUID, uint32 itemid, uint32 count, Loot* loot, uint32 itemIndex);
-    void RemoveStoredLootMoney(ObjectGuid containerGUID, Loot* loot);
-    void RemoveStoredLoot(ObjectGuid containerGUID);
+    void RemoveStoredLootItem(ObjectGuid containerGUID, uint32 itemid, uint32 count, Loot* loot, uint32 itemIndex, CharacterDatabaseTransaction trans = nullptr);
+    void RemoveStoredLootMoney(ObjectGuid containerGUID, Loot* loot, CharacterDatabaseTransaction trans = nullptr);
+    void RemoveStoredLoot(ObjectGuid containerGUID, CharacterDatabaseTransaction trans = nullptr);
+
+    // Once the player is saved, a container in the buyback tab isn't in the database anymore, and its loot is only
+    // kept in memory. If it's bought back, both are saved again together
+    void RemoveStoredLootFromDB(ObjectGuid containerGUID, CharacterDatabaseTransaction trans = nullptr);
+    void SaveStoredLoot(ObjectGuid containerGUID, CharacterDatabaseTransaction trans);
 
 private:
+    void AddEntriesToDB(ObjectGuid containerGUID, StoredLootItemList const& itemList,
+        CharacterDatabaseTransaction trans);
+
     LootItemContainer lootItemStore;
 };
 

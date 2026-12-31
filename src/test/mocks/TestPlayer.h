@@ -24,6 +24,7 @@ class TestPlayer : public Player
 {
 public:
     using Player::Player;
+    using Unit::_UpdateAutoRepeatSpell;
 
     void UpdateObjectVisibility(bool /*forced*/ = true, bool /*fromUpdate*/ = false) override { }
 
@@ -42,6 +43,27 @@ public:
     {
         Object::_Create(guidLow, uint32(0), HighGuid::Player);
     }
+
+    void SetGuidForTest(ObjectGuid guid) { Object::_Create(guid); }
+
+    void SetSocialForTest(PlayerSocial* social) { m_social = social; }
+
+    // GetTeamId(true) reads the original race, which setRace() leaves unchanged.
+    void SetRaceForTest(uint8 race)
+    {
+        m_realRace = race;
+        m_race = race;
+    }
+
+    void SetZoneAndAreaForTest(uint32 zoneId, uint32 areaId)
+    {
+        _zoneId = zoneId;
+        _areaId = areaId;
+        _updatePositionData = false;
+    }
+
+    void SetRegenTimerForTest(uint32 ms) { m_regenTimer = ms; }
+    void SetDeathTimerForTest(uint32 ms) { m_deathTimer = ms; }
 };
 
 #endif //AZEROTHCORE_TEST_PLAYER_H

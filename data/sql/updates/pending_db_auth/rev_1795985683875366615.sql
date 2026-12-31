@@ -68,30 +68,30 @@ CREATE TABLE IF NOT EXISTS `battlenet_reports` (
   CONSTRAINT `fk_bnet_reports_reporter` FOREIGN KEY (`reporter_account_id`) REFERENCES `battlenet_accounts` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Battle.net player and invite reports';
 
-DELETE FROM `rbac_permissions` WHERE `id` BETWEEN 947 AND 958;
+DELETE FROM `rbac_permissions` WHERE `id` BETWEEN 951 AND 961;
 INSERT INTO `rbac_permissions` (`id`, `name`) VALUES
-(947, 'Command: bnetaccount create'),
-(948, 'Command: bnetaccount delete'),
-(949, 'Command: bnetaccount info'),
-(950, 'Command: bnetaccount link'),
-(951, 'Command: bnetaccount unlink'),
-(952, 'Command: bnetaccount set password'),
-(953, 'Command: bnetaccount set name'),
-(954, 'Command: bnetaccount set lock'),
-(955, 'Command: bnetaccount flag list'),
-(956, 'Command: bnetaccount flag add'),
-(957, 'Command: bnetaccount flag remove');
+(951, 'Command: bnetaccount create'),
+(952, 'Command: bnetaccount delete'),
+(953, 'Command: bnetaccount info'),
+(954, 'Command: bnetaccount link'),
+(955, 'Command: bnetaccount unlink'),
+(956, 'Command: bnetaccount set password'),
+(957, 'Command: bnetaccount set name'),
+(958, 'Command: bnetaccount set lock'),
+(959, 'Command: bnetaccount flag list'),
+(960, 'Command: bnetaccount flag add'),
+(961, 'Command: bnetaccount flag remove');
 
-DELETE FROM `rbac_linked_permissions` WHERE `id` = 196 AND `linkedId` BETWEEN 947 AND 958;
+DELETE FROM `rbac_linked_permissions` WHERE `id` = 196 AND `linkedId` BETWEEN 951 AND 961;
 INSERT INTO `rbac_linked_permissions` (`id`, `linkedId`) VALUES
-(196, 947),
-(196, 948),
-(196, 949),
-(196, 950),
 (196, 951),
 (196, 952),
 (196, 953),
 (196, 954),
 (196, 955),
 (196, 956),
-(196, 957);
+(196, 957),
+(196, 958),
+(196, 959),
+(196, 960),
+(196, 961);

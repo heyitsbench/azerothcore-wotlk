@@ -18,16 +18,23 @@
 #include "SmartAI.h"
 #include "AreaTriggerScript.h"
 #include "CellImpl.h"
+#include "ConditionMgr.h"
+#include "EventScript.h"
 #include "GridDefines.h"
 #include "GridNotifiers.h"
 #include "Group.h"
+#include "Map.h"
+#include "MoveSpline.h"
+#include "ObjectAccessor.h"
 #include "ObjectDefines.h"
 #include "ObjectMgr.h"
-#include "ScriptMgr.h"
 #include "ScriptedCreature.h"
+#include "ScriptMgr.h"
 #include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "Vehicle.h"
+#include "WaypointMgr.h"
+#include <set>
 
 SmartAI::SmartAI(Creature* c) : CreatureAI(c)
 {
@@ -249,6 +256,9 @@ void SmartAI::StartPath(ForcedMovement forcedMovement, uint32 path, bool repeat,
 
     if (WaypointNode const* wp = GetNextWayPoint())
     {
+        // The path's own events and movement must not wait for the interaction that started it
+        me->ClearInteractionPause();
+
         AddEscortState(SMART_ESCORT_ESCORTING);
         mCanRepeatPath = repeat;
         mForcedMovement = forcedMovement;
@@ -286,7 +296,8 @@ bool SmartAI::LoadPath(uint32 entry, PathSource pathSource)
         }
         case PathSource::WAYPOINT_MGR:
         {
-            mWayPoints = sWaypointMgr->GetPath(entry);
+            _sharedWayPoints = sWaypointMgr->GetSharedPath(entry);
+            mWayPoints = _sharedWayPoints.get();
             if (!mWayPoints)
             {
                 GetScript()->SetPathId(0);
@@ -477,6 +488,10 @@ void SmartAI::UpdatePath(const uint32 diff)
     else
         mEscortInvokerCheckTimer -= diff;
 
+    // The interaction stopped the spline: wait here, or the path would be relaunched at once
+    if (me->IsPausedForInteraction())
+        return;
+
     // handle pause
     if (HasEscortState(SMART_ESCORT_PAUSED))
     {
@@ -566,6 +581,10 @@ void SmartAI::CheckConditions(const uint32 diff)
 
 void SmartAI::UpdateAI(uint32 diff)
 {
+    // The charm AI got the uncharm call; resync once this AI is restored
+    if (mIsCharmed && !me->IsCharmed())
+        OnCharmed(false);
+
     if (!me->IsAlive())
     {
         if (IsEngaged())
@@ -774,7 +793,7 @@ void SmartAI::EnterEvadeMode(EvadeReason why)
     else if (mFollowGuid)
     {
         if (Unit* target = ObjectAccessor::GetUnit(*me, mFollowGuid))
-            me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle);
+            MoveToFollowTarget(target);
         me->ClearUnitState(UNIT_STATE_EVADE);
 
         // xinef: do not forget to reset scripts as we wont call reached home
@@ -861,6 +880,8 @@ bool SmartAI::AssistPlayerInCombatAgainst(Unit* who)
 
 void SmartAI::JustRespawned()
 {
+    // A charm that ended with the death left this set; there is no uncharm handling to run after respawn
+    mIsCharmed = false;
     mDespawnTime = 0;
     mDespawnState = 0;
     mEscortState = SMART_ESCORT_NONE;
@@ -869,7 +890,6 @@ void SmartAI::JustRespawned()
         me->RestoreFaction();
     mJustReset = true;
     JustReachedHome();
-    GetScript()->ProcessEventsFor(SMART_EVENT_RESPAWN);
     mFollowGuid.Clear();//do not reset follower on Reset(), we need it after combat evade
     mFollowDist = 0;
     mFollowAngle = 0;
@@ -879,6 +899,7 @@ void SmartAI::JustRespawned()
     mFollowCreditType = 0;
     mFollowArrivedAlive = true;
     aiDataSet.clear();
+    GetScript()->ProcessEventsFor(SMART_EVENT_RESPAWN);
 }
 
 void SmartAI::JustReachedHome()
@@ -1110,7 +1131,7 @@ void SmartAI::InitializeAI()
     }
 }
 
-void SmartAI::OnCharmed(bool /* apply */)
+void SmartAI::OnCharmed(bool apply)
 {
     bool const charmed = me->IsCharmed();
     if (charmed) // do this before we change charmed state, as charmed state might prevent these things from processing
@@ -1142,6 +1163,11 @@ void SmartAI::OnCharmed(bool /* apply */)
     }
 
     GetScript()->ProcessEventsFor(SMART_EVENT_CHARMED, nullptr, 0, 0, charmed);
+
+    // Scripts without WHILE_CHARMED events hand control to PetAI/PossessedAI while charmed.
+    // Vehicles keep SmartAI: the uncharm on passenger exit would otherwise skip their PASSENGER_REMOVED events.
+    if (charmed && !me->IsVehicle() && !GetScript()->HasAnyEventWithFlag(SMART_EVENT_FLAG_WHILE_CHARMED))
+        CreatureAI::OnCharmed(apply);
 }
 
 void SmartAI::DoAction(int32 param)
@@ -1306,7 +1332,19 @@ void SmartAI::SetFollow(Unit* target, float dist, float angle, uint32 credit, ui
     mFollowArrivedEntry = end;
     mFollowArrivedAlive = !aliveState; // negate - 0 is alive
     mFollowCreditType = creditType;
-    me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle, MOTION_SLOT_ACTIVE, true, false);
+    MoveToFollowTarget(target);
+}
+
+void SmartAI::MoveToFollowTarget(Unit* target)
+{
+    // A creature the server moves is followed like a formation leader: keep its pace and catch up when behind.
+    // Formation distances don't count the follower's own size, so add it to keep the follow distance.
+    // A player, or a creature a player drives, possesses or charms, is followed at the follower's own speed:
+    // players and the creatures they drive or possess move without server splines.
+    if (target->IsCreature() && !target->GetCharmerGUID().IsPlayer())
+        me->GetMotionMaster()->MoveFormation(target, mFollowDist + me->GetCombatReach(), mFollowAngle, 0, 0, MOTION_SLOT_ACTIVE);
+    else
+        me->GetMotionMaster()->MoveFollow(target, mFollowDist, mFollowAngle, MOTION_SLOT_ACTIVE, true, false);
 }
 
 void SmartAI::StopFollow(bool complete)
@@ -1402,7 +1440,7 @@ void SmartAI::DistancingEnded()
 
 bool SmartAI::IsMainSpellPrevented(SpellInfo const* spellInfo) const
 {
-    if (me->GetSpellHistory()->IsSchoolLocked(spellInfo->GetSchoolMask()))
+    if (me->HasSpellHistory() && me->GetSpellHistory()->IsSchoolLocked(spellInfo->GetSchoolMask()))
         return true;
 
     if (spellInfo->PreventionType == SPELL_PREVENTION_TYPE_SILENCE && me->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SILENCED))
@@ -1602,7 +1640,69 @@ public:
     }
 };
 
+class SmartEventTrigger : public EventScript
+{
+public:
+    SmartEventTrigger() : EventScript("SmartEventTrigger") {}
+
+    void OnTrigger(WorldObject* object, WorldObject* invoker, uint32 eventId) override
+    {
+        std::set<uint32> delays;
+        for (SmartScriptHolder const& holder : sSmartScriptMgr->GetScript(int32(eventId), SMART_SCRIPT_TYPE_EVENT))
+            if (holder.GetEventType() == SMART_EVENT_SEND_EVENT_TRIGGER)
+                delays.insert(holder.event.sendEvent.delay);
+
+        Map* map = object ? object->GetMap() : invoker->GetMap();
+        ObjectGuid objectGuid = object ? object->GetGUID() : ObjectGuid::Empty;
+        ObjectGuid invokerGuid = invoker ? invoker->GetGUID() : ObjectGuid::Empty;
+
+        for (uint32 delay : delays)
+            if (delay)
+                map->Events.AddEventAtOffset([map, objectGuid, invokerGuid, eventId, delay]()
+                {
+                    WorldObject* foundObject = FindOnMap(map, objectGuid);
+                    RunRows(foundObject, FindOnMap(map, invokerGuid), eventId, delay, objectGuid && !foundObject);
+                }, Milliseconds(delay));
+
+        // Last, its actions can remove both objects
+        if (delays.contains(0))
+            RunRows(object, invoker, eventId, 0);
+    }
+
+private:
+    static WorldObject* FindOnMap(Map* map, ObjectGuid const& guid)
+    {
+        if (guid.IsPlayer())
+            return ObjectAccessor::GetPlayer(map, guid);
+
+        if (guid.IsAnyTypeCreature())
+            return map->GetCreature(guid);
+
+        if (guid.IsAnyTypeGameObject())
+            return map->GetGameObject(guid);
+
+        return nullptr;
+    }
+
+    static void RunRows(WorldObject* object, WorldObject* invoker, uint32 eventId, uint32 delay, bool objectGone = false)
+    {
+        WorldObject* baseObject = object ? object : invoker;
+        if (!baseObject)
+            return;
+
+        SmartScript script;
+        script.OnInitialize(baseObject, nullptr, eventId);
+
+        // The invoker only owns the script of an event that never had an object
+        if (objectGone)
+            script.ClearBaseObject(invoker);
+
+        script.ProcessEventsFor(SMART_EVENT_SEND_EVENT_TRIGGER, invoker ? invoker->ToUnit() : nullptr, delay, 0, false, nullptr, invoker ? invoker->ToGameObject() : nullptr);
+    }
+};
+
 void AddSC_SmartScripts()
 {
     new SmartTrigger();
+    new SmartEventTrigger();
 }

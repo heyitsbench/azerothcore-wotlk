@@ -21,9 +21,12 @@
 #include "DatabaseEnv.h"
 #include "ObjectGuid.h"
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 class Player;
 class WorldPacket;
+class WorldSession;
 
 enum FriendStatus
 {
@@ -89,8 +92,8 @@ enum FriendsResult : uint8
     FRIEND_MUTE_REMOVED     = 0x17,
     FRIEND_MUTE_AMBIGUOUS   = 0x18,                         // That name is ambiguous, type more of the player's server name
     FRIEND_UNK1             = 0x19,                         // no message at client
-    FRIEND_UNK2             = 0x1A,
-    FRIEND_UNK3             = 0x1B,
+    FRIEND_FLAGS_CHANGED    = 0x1A,
+    FRIEND_AREA_CHANGED     = 0x1B,
     FRIEND_UNKNOWN          = 0x1C                          // Unknown friend response from server
 };
 
@@ -115,12 +118,16 @@ class PlayerSocial
         ObjectGuid const& GetPlayerGUID() const { return m_playerGUID; }
         void SetPlayerGUID(ObjectGuid const& guid) { m_playerGUID = guid; }
         uint32 GetNumberOfSocialsWithFlag(SocialFlag flag) const;
+        void SetSocialEntryForTest(ObjectGuid const& friendGuid, uint8 flags, std::string const& note);
     private:
         bool _checkContact(ObjectGuid const& guid, SocialFlag flags) const;
         typedef std::map<ObjectGuid, FriendInfo> PlayerSocialMap;
         PlayerSocialMap m_playerSocialMap;
         ObjectGuid m_playerGUID;
 };
+
+// Whether one of the two accounts was recruited by the other one (Refer-a-Friend). Both sessions must exist.
+bool AreAccountsRafLinked(WorldSession const* first, WorldSession const* second);
 
 class SocialMgr
 {
@@ -131,7 +138,7 @@ class SocialMgr
     public:
         static SocialMgr* instance();
         // Misc
-        void RemovePlayerSocial(ObjectGuid const& guid) { m_socialMap.erase(guid); }
+        void RemovePlayerSocial(ObjectGuid const& guid);
         static void GetFriendInfo(Player* player, ObjectGuid const& friendGUID, FriendInfo& friendInfo);
         // Packet management
         void MakeFriendStatusPacket(FriendsResult result, ObjectGuid const& friend_guid, WorldPacket* data);
@@ -140,8 +147,12 @@ class SocialMgr
         // Loading
         PlayerSocial* LoadFromDB(PreparedQueryResult result, ObjectGuid const& guid);
     private:
+        friend class PlayerSocial;
+        void AddFriendLister(ObjectGuid const& listerGuid, ObjectGuid const& friendGuid);
+        void RemoveFriendLister(ObjectGuid const& listerGuid, ObjectGuid const& friendGuid);
         typedef std::map<ObjectGuid, PlayerSocial> SocialMap;
         SocialMap m_socialMap;
+        std::unordered_map<ObjectGuid, std::unordered_set<ObjectGuid>> _friendListers;
 };
 
 #define sSocialMgr SocialMgr::instance()

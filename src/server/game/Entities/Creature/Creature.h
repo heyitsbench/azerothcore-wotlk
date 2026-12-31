@@ -57,6 +57,8 @@ public:
     void SetDisplayFromModel(uint32 modelIdx);
 
     void DisappearAndDie();
+    // The client shows a death when a dead creature or any totem is removed, but not for pets
+    [[nodiscard]] bool IsRemovedAsDead() const { return IsTotem() || (!IsPet() && !IsAlive()); }
 
     [[nodiscard]] bool isVendorWithIconSpeak() const;
 
@@ -80,6 +82,12 @@ public:
     [[nodiscard]] bool IsGuard() const { return HasFlagsExtra(CREATURE_FLAG_EXTRA_GUARD); }
     CreatureMovementData const& GetMovementTemplate() const;
     void PauseMovementForInteraction();
+    /// Whether PauseMovementForInteraction also pauses the SmartAI script (off by default)
+    void SetScriptPausedByInteraction(bool enable);
+    /// True while a player's interaction holds the creature; SmartAI freezes its timed events and escort path meanwhile
+    [[nodiscard]] bool IsPausedForInteraction() const { return _interactionPauseTimer != 0; }
+    /// Lets the scripts go on; a movement paused by the interaction keeps its own timer
+    void ClearInteractionPause() { _interactionPauseTimer = 0; }
     [[nodiscard]] bool CanWalk() const { return GetMovementTemplate().IsGroundAllowed(); }
     [[nodiscard]] bool CanSwim() const override;
     [[nodiscard]] bool CanEnterWater() const override;
@@ -96,7 +104,7 @@ public:
     * - Passive : The creature will not attack anyone
     * - Neutral : The creature will attack only if attacked
     */
-    void SetReactState(ReactStates state) { m_reactState = state; }
+    void SetReactState(ReactStates state);
     [[nodiscard]] ReactStates GetReactState() const { return m_reactState; }
     [[nodiscard]] bool HasReactState(ReactStates state) const { return (m_reactState == state); }   /// @brief Check if the creature has the specified ReactState
     void InitializeReactState();
@@ -146,14 +154,6 @@ public:
     bool SetSwim(bool enable) override;
     bool HasSpellFocus(Spell const* focusSpell = nullptr) const;
 
-    struct
-    {
-        ::Spell const* Spell = nullptr;
-        uint32 Delay = 0;         // ms until the creature's target should snap back (0 = no snapback scheduled)
-        ObjectGuid Target;        // the creature's "real" target while casting
-        float Orientation = 0.0f; // the creature's "real" orientation while casting
-    } _spellFocusInfo;
-
     [[nodiscard]] uint32 GetShieldBlockValue() const override
     {
         return (GetLevel() / 2 + uint32(GetStat(STAT_STRENGTH) / 20));
@@ -165,7 +165,7 @@ public:
     [[nodiscard]] bool HasSpell(uint32 spellID) const override;
 
     void UpdateMovementFlags();
-    uint32 GetRandomId(uint32 id1, uint32 id2, uint32 id3);
+    [[nodiscard]] Position const& GetLastMovementFlagsPos() const { return LastMovementFlagsPos; }
     bool UpdateEntry(uint32 entry, CreatureData const* data = nullptr, bool changelevel = true, bool updateAI = false);
     bool UpdateEntry(uint32 entry, bool updateAI) { return UpdateEntry(entry, nullptr, true, updateAI); }
     bool UpdateStats(Stats stat) override;
@@ -174,6 +174,7 @@ public:
     void UpdateArmor() override;
     void UpdateMaxHealth() override;
     void UpdateMaxPower(Powers power) override;
+    void UpdateFocusRegen();
     void UpdateAttackPowerAndDamage(bool ranged = false) override;
     void CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage, uint8 damageIndex) override;
 
@@ -227,11 +228,14 @@ public:
     [[nodiscard]] bool hasLootRecipient() const { return m_lootRecipient || m_lootRecipientGroup; }
     bool isTappedBy(Player const* player) const;    // return true if the creature is tapped by the player or a member of his party.
     [[nodiscard]] bool CanGeneratePickPocketLoot() const;
+    [[nodiscard]] bool IsKilledUnderPossessedAI() const { return _killedUnderPossessedAI; }
     void SetPickPocketLootTime();
     void ResetPickPocketLootTime() { lootPickPocketRestoreTime = 0; }
 
     void SetLootRecipient (Unit* unit, bool withGroup = true);
     void AllLootRemovedFromCorpse();
+    // Finishes a corpse whose last item was settled by a roll after the loot window was closed
+    void FinishLootAfterRoll();
 
     [[nodiscard]] uint16 GetLootMode() const { return m_LootMode; }
     [[nodiscard]] bool HasLootMode(uint16 lootMode) const { return m_LootMode & lootMode; }
@@ -251,6 +255,7 @@ public:
     [[nodiscard]] float GetDetectionRange() const { return m_detectionDistance; }
 
     void SendAIReaction(AiReaction reactionType);
+    void SendAggroReaction(); // once per fight
 
     [[nodiscard]] Unit* SelectNearestTarget(float dist = 0, bool playerOnly = false) const;
     [[nodiscard]] Unit* SelectNearestTargetInAttackDistance(float dist) const;
@@ -500,7 +505,7 @@ protected:
 
     Position m_homePosition;
     Position m_transportHomePosition;
-    Position LastMovementFlagsPos; // where UpdateMovementFlags() last ran while wandering (swim/fly flag refresh cadence)
+    Position LastMovementFlagsPos{INVALID_HEIGHT, INVALID_HEIGHT, INVALID_HEIGHT}; // where UpdateMovementFlags() last ran (swim/fly flag refresh cadence)
 
     bool DisableReputationReward;
     bool DisableLootReward;
@@ -521,6 +526,10 @@ protected:
 
 private:
     void ForcedDespawn(Milliseconds timeMSToDespawn = 0ms, Seconds forcedRespawnTimer = 0s);
+    bool RestoreAIAfterCharmedDeath();
+
+    // PossessedAI::JustDied disabled the loot of a creature killed under it; it misses JustDied once restored
+    bool _killedUnderPossessedAI{false};
 
     [[nodiscard]] bool CanPeriodicallyCallForAssistance() const;
 
@@ -540,6 +549,7 @@ private:
     ObjectGuid m_cannotReachTarget;
 
     Spell const* _focusSpell;   ///> Locks the target during spell cast for proper facing
+    bool _aggroReactionSent = false; ///> The aggro sound of the current fight was played
     ObjectGuid _spellFocusTarget; ///> Saved target during spell focus for restoration
 
     CreatureTextRepeatGroup m_textRepeat;
@@ -548,6 +558,8 @@ private:
     bool _isMissingSwimmingFlagOutOfCombat;
 
     uint32 m_assistanceTimer;
+    bool _scriptPausedByInteraction = false;
+    uint32 _interactionPauseTimer = 0; ///< (ms) time left before scripts go on after a player interaction
 
     uint32 _playerDamageReq;
     bool _damagedByPlayer;

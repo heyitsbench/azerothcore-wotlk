@@ -21,6 +21,7 @@
 #include "ObjectGuid.h"
 #include "Packet.h"
 #include "Weather.h"
+#include <string>
 
 enum WeatherState : uint32;
 
@@ -28,6 +29,12 @@ namespace WorldPackets
 {
     namespace Misc
     {
+        enum ComplainResultType : uint8
+        {
+            COMPLAIN_RESULT_CHAT     = 0x00,
+            COMPLAIN_RESULT_CALENDAR = 0x0C
+        };
+
         class AC_GAME_API Weather final : public ServerPacket
         {
         public:
@@ -140,6 +147,22 @@ namespace WorldPackets
             ObjectGuid Roller;
         };
 
+        class WorldTeleport final : public ClientPacket
+        {
+        public:
+            WorldTeleport(WorldPacket&& packet) : ClientPacket(CMSG_WORLD_TELEPORT, std::move(packet)) { }
+
+            void Read() override;
+
+            uint32 Time = 0;          // client time in milliseconds
+            uint32 MapID = 0;
+            ObjectGuid TransportGuid; // the client's worldport command always sends 0
+            float PositionX = 0.0f;
+            float PositionY = 0.0f;
+            float PositionZ = 0.0f;
+            float Orientation = 0.0f; // radians
+        };
+
         class StartMirrorTimer final : public ServerPacket
         {
         public:
@@ -230,11 +253,13 @@ namespace WorldPackets
         class ComplainResult final : public ServerPacket
         {
         public:
-            ComplainResult() : ServerPacket(SMSG_COMPLAIN_RESULT, 1) {}
+            ComplainResult() : ServerPacket(SMSG_COMPLAIN_RESULT, 1 + 1) {}
 
             WorldPacket const* Write() override;
 
-            uint8 Unk = 0;
+            uint8 Status = 0; // 1 turns the client's complaint system off
+            // COMPLAIN_RESULT_CALENDAR is shown in the calendar and clears its pending action
+            uint8 Result = COMPLAIN_RESULT_CHAT;
         };
 
         class PlayTimeWarning final : public ServerPacket
@@ -246,6 +271,39 @@ namespace WorldPackets
 
             uint32 Flag = 0; // PlayTimeFlag mask, set by WorldSession::SendPlayTimeWarning
             int32 PlayTimeRemaining = 0;
+        };
+
+        class PlayerSkinned final : public ServerPacket
+        {
+        public:
+            PlayerSkinned() : ServerPacket(SMSG_PLAYER_SKINNED, 1) { }
+
+            WorldPacket const* Write() override;
+
+            bool FreeSpirit = false; // The spirit was still in the body and got released
+        };
+
+        class DefenseMessage final : public ServerPacket
+        {
+        public:
+            DefenseMessage() : ServerPacket(SMSG_DEFENSE_MESSAGE, 4 + 4 + 64) {}
+
+            WorldPacket const* Write() override;
+
+            uint32 ZoneID = 0;
+            std::string MessageText;
+        };
+
+        class RemovedFromPvPQueue final : public ServerPacket
+        {
+        public:
+            RemovedFromPvPQueue() : ServerPacket(SMSG_REMOVED_FROM_PVP_QUEUE, 4) { }
+            explicit RemovedFromPvPQueue(uint32 reason)
+                : ServerPacket(SMSG_REMOVED_FROM_PVP_QUEUE, 4), Reason(reason) { }
+
+            WorldPacket const* Write() override;
+
+            uint32 Reason = 0;
         };
     }
 }

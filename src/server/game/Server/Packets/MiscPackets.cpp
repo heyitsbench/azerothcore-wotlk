@@ -82,6 +82,17 @@ WorldPacket const* WorldPackets::Misc::MinimapPing::Write()
     return &_worldPacket;
 }
 
+void WorldPackets::Misc::WorldTeleport::Read()
+{
+    _worldPacket >> Time;
+    _worldPacket >> MapID;
+    _worldPacket >> TransportGuid;
+    _worldPacket >> PositionX;
+    _worldPacket >> PositionY;
+    _worldPacket >> PositionZ;
+    _worldPacket >> Orientation;
+}
+
 void WorldPackets::Misc::RandomRollClient::Read()
 {
     _worldPacket >> Min;
@@ -164,7 +175,8 @@ void WorldPackets::Misc::Complain::Read()
 
 WorldPacket const* WorldPackets::Misc::ComplainResult::Write()
 {
-    _worldPacket << Unk;
+    _worldPacket << Status;
+    _worldPacket << Result;
 
     return &_worldPacket;
 }
@@ -173,6 +185,29 @@ WorldPacket const* WorldPackets::Misc::PlayTimeWarning::Write()
 {
     _worldPacket << Flag;
     _worldPacket << PlayTimeRemaining;
+
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Misc::PlayerSkinned::Write()
+{
+    _worldPacket << uint8(FreeSpirit);
+
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Misc::DefenseMessage::Write()
+{
+    _worldPacket << ZoneID;
+    _worldPacket << uint32(MessageText.length() + 1); // counts the null terminator
+    _worldPacket << MessageText;
+
+    return &_worldPacket;
+}
+
+WorldPacket const* WorldPackets::Misc::RemovedFromPvPQueue::Write()
+{
+    _worldPacket << uint32(Reason);
 
     return &_worldPacket;
 }

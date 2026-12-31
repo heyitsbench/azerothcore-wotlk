@@ -626,9 +626,9 @@ void BnetSession::CompleteAuthentication()
     _activeToon.ProgramId = BattleNet::MakeFourCC("WoW");
     _activeToon.Realm = 1;
     _activeRealmName = "AzerothCore";
-    if (!sRealmList->GetRealms().empty())
+    if (std::shared_ptr<RealmList::RealmMap const> const realms = sRealmList->GetRealms(); realms && !realms->empty())
     {
-        Realm const& firstRealm = sRealmList->GetRealms().begin()->second;
+        Realm const& firstRealm = realms->begin()->second;
         _activeToon.Realm = firstRealm.Id.Realm;
         _activeRealmName = firstRealm.Name;
     }
@@ -683,9 +683,9 @@ void BnetSession::CompleteReconnection()
     _activeToon.ProgramId = BattleNet::MakeFourCC("WoW");
     _activeToon.Realm = 1;
     _activeRealmName = "AzerothCore";
-    if (!sRealmList->GetRealms().empty())
+    if (std::shared_ptr<RealmList::RealmMap const> const realms = sRealmList->GetRealms(); realms && !realms->empty())
     {
-        Realm const& firstRealm = sRealmList->GetRealms().begin()->second;
+        Realm const& firstRealm = realms->begin()->second;
         _activeToon.Realm = firstRealm.Id.Realm;
         _activeRealmName = firstRealm.Name;
     }
@@ -1008,31 +1008,34 @@ void BnetSession::SendRealmListBurst(std::vector<std::pair<BattleNet::BnetRealmH
     SendAuroraPacket(BattleNet::BuildS2C_WoWRSbRsSuccess(toonCounts));
 
     boost::asio::ip::address clientIp = GetRemoteIpAddress();
-    for (auto const& [realmHandle, realm] : sRealmList->GetRealms())
+    if (std::shared_ptr<RealmList::RealmMap const> const realms = sRealmList->GetRealms())
     {
-        BattleNet::BnetRealmInfo info;
-        info.Id.Region = _account.Region;
-        info.Id.Site = 1;
-        info.Id.Realm = realm.Id.Realm;
-        info.Name = realm.Name;
-        info.Type = static_cast<int32>(realm.Type);
-        info.Category = realm.Timezone;
-        info.StateFlags = (realm.Flags & REALM_FLAG_OFFLINE)
-            ? BattleNet::BNET_REALM_INFO_FLAG_OFFLINE
-            : BattleNet::BNET_REALM_INFO_FLAG_NONE;
-        info.InfoFlags = static_cast<uint8>(realm.Flags);
-        info.Population = realm.PopulationLevel;
-        info.ConfigId = realm.Id.Realm;
+        for (auto const& [realmHandle, realm] : *realms)
+        {
+            BattleNet::BnetRealmInfo info;
+            info.Id.Region = _account.Region;
+            info.Id.Site = 1;
+            info.Id.Realm = realm.Id.Realm;
+            info.Name = realm.Name;
+            info.Type = static_cast<int32>(realm.Type);
+            info.Category = realm.Timezone;
+            info.StateFlags = (realm.Flags & REALM_FLAG_OFFLINE)
+                ? BattleNet::BNET_REALM_INFO_FLAG_OFFLINE
+                : BattleNet::BNET_REALM_INFO_FLAG_NONE;
+            info.InfoFlags = static_cast<uint8>(realm.Flags);
+            info.Population = realm.PopulationLevel;
+            info.ConfigId = realm.Id.Realm;
 
-        if (RealmBuildInfo const* buildInfo = sRealmList->GetBuildInfo(realm.Build))
-            info.Version = Acore::StringFormat("{}.{}.{}.{}",
-                buildInfo->MajorVersion, buildInfo->MinorVersion, buildInfo->BugfixVersion, buildInfo->Build);
+            if (RealmBuildInfo const* buildInfo = sRealmList->GetBuildInfo(realm.Build))
+                info.Version = Acore::StringFormat("{}.{}.{}.{}",
+                    buildInfo->MajorVersion, buildInfo->MinorVersion, buildInfo->BugfixVersion, buildInfo->Build);
 
-        boost::asio::ip::tcp::endpoint ep = realm.GetAddressForClient(clientIp);
-        info.IPv4HostOrder = ep.address().is_v4() ? ep.address().to_v4().to_uint() : 0x7F000001u;
-        info.Port = ep.port();
+            boost::asio::ip::tcp::endpoint ep = realm.GetAddressForClient(clientIp);
+            info.IPv4HostOrder = ep.address().is_v4() ? ep.address().to_v4().to_uint() : 0x7F000001u;
+            info.Port = ep.port();
 
-        SendAuroraPacket(BattleNet::BuildS2C_WoWRUpd(info));
+            SendAuroraPacket(BattleNet::BuildS2C_WoWRUpd(info));
+        }
     }
 
     SendAuroraPacket(BattleNet::BuildS2C_WoWRComp());
@@ -1070,11 +1073,20 @@ int BnetSession::HandleWoWR(BattleNet::BitReader& r, uint8 cmd)
                 return r.IsIncomplete() ? 0 : -1;
             }
 
-            Realm const* chosen = (cmd == BattleNet::WOWR_JNRQ)
-                ? sRealmList->GetRealm(RealmHandle(requestedRealm.Realm))
-                : nullptr;
-            if (!chosen && !sRealmList->GetRealms().empty())
-                chosen = &sRealmList->GetRealms().begin()->second;
+            std::shared_ptr<RealmList::RealmMap const> const realms = sRealmList->GetRealms();
+            Realm const* chosen = nullptr;
+            if (realms)
+            {
+                if (cmd == BattleNet::WOWR_JNRQ)
+                {
+                    auto it = realms->find(RealmHandle(requestedRealm.Realm));
+                    if (it != realms->end())
+                        chosen = &it->second;
+                }
+
+                if (!chosen && !realms->empty())
+                    chosen = &realms->begin()->second;
+            }
 
             if (!chosen || (chosen->Flags & REALM_FLAG_OFFLINE))
             {

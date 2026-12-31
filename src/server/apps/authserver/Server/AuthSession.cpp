@@ -27,12 +27,14 @@
 #include "Log.h"
 #include "RealmList.h"
 #include "SecretMgr.h"
-#include "StringConvert.h"
 #include "TOTP.h"
 #include "Util.h"
 #include <algorithm>
 #include <boost/lexical_cast.hpp>
 #include <cctype>
+#include <chrono>
+#include <memory>
+#include <string_view>
 
 using boost::asio::ip::tcp;
 
@@ -116,7 +118,7 @@ static_assert(sizeof(sAuthReconnectProof_C) == (1 + 16 + 20 + 20 + 1));
 
 std::array<uint8, 16> VersionChallenge = { { 0xBA, 0xA3, 0x1E, 0x99, 0xA0, 0x0B, 0x21, 0x57, 0xFC, 0x37, 0x3F, 0xB3, 0x69, 0xCD, 0xD2, 0xF1 } };
 
-#define MAX_ACCEPTED_CHALLENGE_SIZE (sizeof(AUTH_LOGON_CHALLENGE_C) + 16)
+#define MAX_ACCEPTED_CHALLENGE_SIZE (sizeof(AUTH_LOGON_CHALLENGE_C) + 255)
 
 #define AUTH_LOGON_CHALLENGE_INITIAL_SIZE 4
 #define REALM_LIST_PACKET_SIZE 5
@@ -166,7 +168,10 @@ void AccountInfo::LoadResult(Field* fields)
 }
 
 AuthSession::AuthSession(IoContextTcpSocket&& socket) :
-    Socket(std::move(socket)), _status(STATUS_CHALLENGE), _build(0), _expversion(0) { }
+    Socket(std::move(socket)), _status(STATUS_CHALLENGE), _build(0), _expversion(0)
+{
+    SetPreAuthTimeout(std::chrono::seconds(DEFAULT_PRE_AUTH_TIMEOUT));
+}
 
 void AuthSession::Start()
 {
@@ -186,6 +191,16 @@ bool AuthSession::Update()
 
     _queryProcessor.ProcessReadyCallbacks();
 
+    if (!IsAuthed() && IsPreAuthTimedOut())
+    {
+        LOG_DEBUG("server.authserver",
+            "AuthSession::Update: closing unauthenticated connection {}:{} after pre-auth timeout.",
+            GetRemoteIpAddress().to_string(), GetRemotePort());
+        CloseSocket();
+        Cancel();
+        return false;
+    }
+
     return true;
 }
 
@@ -194,14 +209,12 @@ void AuthSession::CheckIpCallback(PreparedQueryResult result)
     if (result)
     {
         bool banned = false;
+        bool permanentlyBanned = false;
 
         for (auto const& fields : *result)
         {
-            if (fields[0].Get<uint64>() != 0)
-            {
-                banned = true;
-                break;
-            }
+            banned |= fields[0].Get<uint64>() != 0;
+            permanentlyBanned |= fields[1].Get<uint64>() != 0;
         }
 
         if (banned)
@@ -209,10 +222,10 @@ void AuthSession::CheckIpCallback(PreparedQueryResult result)
             ByteBuffer pkt;
             pkt << uint8(AUTH_LOGON_CHALLENGE);
             pkt << uint8(0x00);
-            pkt << uint8(WOW_FAIL_BANNED);
+            pkt << uint8(permanentlyBanned ? WOW_FAIL_BANNED : WOW_FAIL_SUSPENDED);
             SendPacket(pkt);
             LOG_DEBUG("session", "[AuthSession::CheckIpCallback] Banned ip '{}:{}' tries to login!", GetRemoteIpAddress().to_string(), GetRemotePort());
-            return;
+            _isRefused = true;
         }
     }
 
@@ -223,15 +236,25 @@ SocketReadCallbackResult AuthSession::ReadHandler()
 {
     MessageBuffer& packet = GetReadBuffer();
 
+    // The client closes the connection. When the server does it, the client shows that instead of the reason
+    if (_isRefused)
+    {
+        // Not more than the challenge the client sent before it got the answer
+        if (packet.GetActiveSize() <= MAX_ACCEPTED_CHALLENGE_SIZE)
+            return SocketReadCallbackResult::KeepReading;
+
+        CloseSocket();
+        return SocketReadCallbackResult::Stop;
+    }
+
     while (packet.GetActiveSize())
     {
         uint8 cmd = packet.GetReadPointer()[0];
         auto itr = Handlers.find(cmd);
         if (itr == Handlers.end())
         {
-            // well we dont handle this, lets just ignore it
-            packet.Reset();
-            break;
+            CloseSocket();
+            return SocketReadCallbackResult::Stop;
         }
 
         if (_status != itr->second.status)
@@ -252,6 +275,18 @@ SocketReadCallbackResult AuthSession::ReadHandler()
             {
                 CloseSocket();
                 return SocketReadCallbackResult::Stop;
+            }
+        }
+        else if (cmd == AUTH_LOGON_PROOF)
+        {
+            sAuthLogonProof_C const* logonProof = reinterpret_cast<sAuthLogonProof_C const*>(packet.GetReadPointer());
+            if (logonProof->securityFlags & 0x04)
+            {
+                if (packet.GetActiveSize() < size + sizeof(uint8))
+                    break;
+
+                uint8 tokenSize = *(packet.GetReadPointer() + size);
+                size += uint16(sizeof(tokenSize)) + tokenSize;
             }
         }
 
@@ -501,12 +536,11 @@ bool AuthSession::HandleLogonProof()
         bool sentToken = (logonProof->securityFlags & 0x04);
         if (sentToken && _totpSecret)
         {
-            uint8 size = *(GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C));
-            std::string token(reinterpret_cast<char*>(GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C) + sizeof(size)), size);
-            GetReadBuffer().ReadCompleted(sizeof(size) + size);
+            uint8 const* tokenData = GetReadBuffer().GetReadPointer() + sizeof(sAuthLogonProof_C);
+            uint8 size = *tokenData;
+            std::string_view token(reinterpret_cast<char const*>(tokenData + sizeof(size)), size);
 
-            uint32 incomingToken = *Acore::StringTo<uint32>(token);
-            tokenSuccess = Acore::Crypto::TOTP::ValidateToken(*_totpSecret, incomingToken);
+            tokenSuccess = Acore::Crypto::TOTP::ValidateToken(*_totpSecret, token);
             memset(_totpSecret->data(), 0, _totpSecret->size());
         }
         else if (!sentToken && !_totpSecret)
@@ -684,6 +718,8 @@ void AuthSession::ReconnectChallengeCallback(PreparedQueryResult result)
     {
         pkt << uint8(WOW_FAIL_UNKNOWN_ACCOUNT);
         SendPacket(pkt);
+        // The client waits for a full reply, only the end of the connection stops it
+        DelayedCloseSocket();
         return;
     }
 
@@ -787,7 +823,8 @@ void AuthSession::RealmListCallback(PreparedQueryResult result)
     ByteBuffer pkt;
 
     std::size_t RealmListSize = 0;
-    for (auto const& [realmHandle, realm] : sRealmList->GetRealms())
+    std::shared_ptr<RealmList::RealmMap const> const realms = sRealmList->GetRealms();
+    for (auto const& [realmHandle, realm] : *realms)
     {
         // don't work with realms which not compatible with the client
         bool okBuild = ((_expversion & POST_BC_EXP_FLAG) && realm.Build == _build) || ((_expversion & PRE_BC_EXP_FLAG) && !AuthHelper::IsPreBCAcceptedClientBuild(realm.Build));

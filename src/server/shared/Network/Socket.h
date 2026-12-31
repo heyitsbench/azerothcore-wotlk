@@ -23,6 +23,8 @@
 #include <atomic>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <chrono>
+#include <cstddef>
 #include <memory>
 #include <queue>
 #include <type_traits>
@@ -67,9 +69,11 @@ template<class T>
 class Socket : public std::enable_shared_from_this<T>
 {
 public:
+    static constexpr std::size_t DEFAULT_MAX_WRITE_QUEUE_BYTES = 16 * 1024 * 1024;
+
     explicit Socket(IoContextTcpSocket&& socket) : _socket(std::move(socket)), _remoteAddress(_socket.remote_endpoint().address()),
         _remotePort(_socket.remote_endpoint().port()), _readBuffer(), _state(SocketState::Open), _isWritingAsync(false),
-        _proxyHeaderReadingState(PROXY_HEADER_READING_STATE_NOT_STARTED)
+        _proxyHeaderReadingState(PROXY_HEADER_READING_STATE_NOT_STARTED), _connectTime(std::chrono::steady_clock::now())
     {
         _readBuffer.Resize(READ_BLOCK_SIZE);
     }
@@ -88,6 +92,7 @@ public:
         SocketState state = _state.load();
         if (state == SocketState::Closed)
         {
+            Cancel();
             return false;
         }
 
@@ -97,8 +102,28 @@ public:
             return true;
         }
 
+        if (_writeQueue.empty() && state == SocketState::Closing)
+        {
+            CloseSocket();
+            Cancel();
+            return false;
+        }
+
         for (; HandleQueue();)
             ;
+
+        if (IsClosed())
+        {
+            Cancel();
+            return false;
+        }
+#else
+        if (!_isWritingAsync && _writeQueue.empty() && state == SocketState::Closing)
+        {
+            CloseSocket();
+            Cancel();
+            return false;
+        }
 #endif
 
         return true;
@@ -158,7 +183,23 @@ public:
 
     void QueuePacket(MessageBuffer&& buffer)
     {
+        if (IsClosed())
+            return;
+
+        std::size_t const bufferBytes = buffer.GetCapacity();
+        std::size_t const queuedBytes = _writeQueueBytes.load(std::memory_order_relaxed);
+        if (_maxWriteQueueBytes > 0 &&
+            (queuedBytes > _maxWriteQueueBytes || bufferBytes > _maxWriteQueueBytes - queuedBytes))
+        {
+            LOG_ERROR("network",
+                "Socket::QueuePacket: closing connection {} because write queue exceeded limit ({} + {} > {} bytes)",
+                GetRemoteIpAddress().to_string(), queuedBytes, bufferBytes, _maxWriteQueueBytes);
+            CloseSocket();
+            return;
+        }
+
         _writeQueue.push(std::move(buffer));
+        _writeQueueBytes.fetch_add(bufferBytes, std::memory_order_relaxed);
 
 #ifdef AC_SOCKET_USE_IOCP
         AsyncProcessQueue();
@@ -168,6 +209,26 @@ public:
     [[nodiscard]] ProxyHeaderReadingState GetProxyHeaderReadingState() const { return _proxyHeaderReadingState; }
 
     [[nodiscard]] bool IsOpen() const { return _state.load() == SocketState::Open; }
+    [[nodiscard]] bool IsClosed() const { return _state.load() == SocketState::Closed; }
+
+    [[nodiscard]] std::size_t GetWriteQueueBytes() const { return _writeQueueBytes.load(std::memory_order_relaxed); }
+    void SetMaxWriteQueueBytes(std::size_t maxWriteQueueBytes) { _maxWriteQueueBytes = maxWriteQueueBytes; }
+
+    void SetPreAuthTimeout(std::chrono::milliseconds timeout) { _preAuthTimeout = timeout; }
+
+    [[nodiscard]] bool IsPreAuthTimedOut(
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const
+    {
+        return _preAuthTimeout.count() > 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - _connectTime) >= _preAuthTimeout;
+    }
+
+    /// Cancels pending async socket operations. Must only be called on the socket's network thread.
+    void Cancel()
+    {
+        boost::system::error_code error;
+        _socket.cancel(error);
+    }
 
     void CloseSocket()
     {
@@ -242,6 +303,9 @@ private:
             return;
         }
 
+        if (!IsOpen())
+            return;
+
         _readBuffer.WriteCompleted(transferredBytes);
         if (ReadHandler() == SocketReadCallbackResult::KeepReading)
             AsyncRead();
@@ -256,6 +320,9 @@ private:
             CloseSocket();
             return;
         }
+
+        if (!IsOpen())
+            return;
 
         _readBuffer.WriteCompleted(transferredBytes);
 
@@ -368,7 +435,10 @@ private:
             _writeQueue.front().ReadCompleted(transferedBytes);
 
             if (!_writeQueue.front().GetActiveSize())
+            {
+                _writeQueueBytes.fetch_sub(_writeQueue.front().GetCapacity(), std::memory_order_relaxed);
                 _writeQueue.pop();
+            }
 
             if (!_writeQueue.empty())
                 AsyncProcessQueue();
@@ -384,7 +454,8 @@ private:
     void WriteHandlerWrapper(boost::system::error_code /*error*/, std::size_t /*transferedBytes*/)
     {
         _isWritingAsync = false;
-        HandleQueue();
+        if (!IsClosed())
+            HandleQueue();
     }
 
     bool HandleQueue()
@@ -406,6 +477,7 @@ private:
                 return AsyncProcessQueue();
             }
 
+            _writeQueueBytes.fetch_sub(queuedMessage.GetCapacity(), std::memory_order_relaxed);
             _writeQueue.pop();
 
             if (_state.load() == SocketState::Closing && _writeQueue.empty())
@@ -417,6 +489,7 @@ private:
         }
         else if (bytesSent == 0)
         {
+            _writeQueueBytes.fetch_sub(queuedMessage.GetCapacity(), std::memory_order_relaxed);
             _writeQueue.pop();
 
             if (_state.load() == SocketState::Closing && _writeQueue.empty())
@@ -432,6 +505,7 @@ private:
             return AsyncProcessQueue();
         }
 
+        _writeQueueBytes.fetch_sub(queuedMessage.GetCapacity(), std::memory_order_relaxed);
         _writeQueue.pop();
 
         if (_state.load() == SocketState::Closing && _writeQueue.empty())
@@ -450,12 +524,16 @@ private:
 
     MessageBuffer _readBuffer;
     std::queue<MessageBuffer> _writeQueue;
+    std::atomic<std::size_t> _writeQueueBytes{0};
+    std::size_t _maxWriteQueueBytes{DEFAULT_MAX_WRITE_QUEUE_BYTES};
 
     std::atomic<SocketState> _state;
 
     bool _isWritingAsync;
 
     ProxyHeaderReadingState _proxyHeaderReadingState;
+    std::chrono::steady_clock::time_point _connectTime;
+    std::chrono::milliseconds _preAuthTimeout{0};
 };
 
 #endif // __SOCKET_H__

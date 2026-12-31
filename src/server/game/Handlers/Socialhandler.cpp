@@ -16,15 +16,16 @@
  */
 
 #include "AccountMgr.h"
+#include "CharacterCache.h"
 #include "Language.h"
-#include "RBAC.h"
 #include "Log.h"
-#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "RBAC.h"
 #include "Realm.h"
 #include "SocialMgr.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include "WorldSession.h"
 
 void WorldSession::HandleContactListOpcode(WorldPacket& recv_data)
@@ -43,16 +44,16 @@ void WorldSession::HandleAddFriendOpcode(WorldPacket& recv_data)
     recv_data >> friendName;
     recv_data >> friendNote;
 
-    if (!normalizePlayerName(friendName))
-        return;
-
-    ObjectGuid friendGuid = sCharacterCache->GetCharacterGuidByName(friendName);
-    if (!friendGuid)
-        return;
-
-    CharacterCacheEntry const* playerData = sCharacterCache->GetCharacterCacheByGuid(friendGuid);
+    CharacterCacheEntry const* playerData = normalizePlayerName(friendName)
+        ? sCharacterCache->GetCharacterCacheByName(friendName)
+        : nullptr;
     if (!playerData)
+    {
+        sSocialMgr->SendFriendStatus(GetPlayer(), FRIEND_NOT_FOUND, ObjectGuid::Empty, false);
         return;
+    }
+
+    ObjectGuid friendGuid = playerData->Guid;
 
     uint32 friendAccountId = playerData->AccountId;
     TeamId teamId = Player::TeamIdForRace(playerData->Race);
@@ -70,17 +71,16 @@ void WorldSession::HandleAddFriendOpcode(WorldPacket& recv_data)
                 friendResult = FRIEND_ALREADY;
             else
             {
-                Player* pFriend = ObjectAccessor::FindConnectedPlayer(friendGuid);
-                if (pFriend && pFriend->IsVisibleGloballyFor(GetPlayer()) && !pFriend->GetSession()->IsGMAccount())
-                    friendResult = FRIEND_ADDED_ONLINE;
-                else
-                    friendResult = FRIEND_ADDED_OFFLINE;
                 if (GetPlayer()->GetSocial()->AddToSocialList(friendGuid, SOCIAL_FLAG_FRIEND))
+                {
                     GetPlayer()->GetSocial()->SetFriendNote(friendGuid, friendNote);
+                    FriendInfo fi;
+                    sSocialMgr->GetFriendInfo(GetPlayer(), friendGuid, fi);
+                    friendResult = fi.Status != FRIEND_STATUS_OFFLINE ? FRIEND_ADDED_ONLINE : FRIEND_ADDED_OFFLINE;
+                }
                 else
-                friendResult = FRIEND_LIST_FULL;
+                    friendResult = FRIEND_LIST_FULL;
             }
-            GetPlayer()->GetSocial()->SetFriendNote(friendGuid, friendNote);
         }
     }
 
@@ -107,14 +107,18 @@ void WorldSession::HandleAddIgnoreOpcode(WorldPacket& recv_data)
 
     recv_data >> ignoreName;
 
-    if (!normalizePlayerName(ignoreName))
-        return;
+    ObjectGuid ignoreGuid;
+    if (normalizePlayerName(ignoreName))
+    {
+        LOG_DEBUG("network", "WORLD: {} asked to Ignore: '{}'", GetPlayer()->GetName(), ignoreName);
+        ignoreGuid = sCharacterCache->GetCharacterGuidByName(ignoreName);
+    }
 
-    LOG_DEBUG("network", "WORLD: {} asked to Ignore: '{}'", GetPlayer()->GetName(), ignoreName);
-
-    ObjectGuid ignoreGuid = sCharacterCache->GetCharacterGuidByName(ignoreName);
     if (!ignoreGuid)
+    {
+        sSocialMgr->SendFriendStatus(GetPlayer(), FRIEND_IGNORE_NOT_FOUND, ObjectGuid::Empty, false);
         return;
+    }
 
     FriendsResult ignoreResult;
 

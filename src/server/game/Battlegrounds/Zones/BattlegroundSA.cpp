@@ -23,6 +23,8 @@
 #include "Language.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
+#include "UpdateData.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
@@ -570,7 +572,7 @@ void BattlegroundSA::TeleportToEntrancePosition(Player* player)
 {
     if (player->GetTeamId() != Attackers)
     {
-        player->TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 1209.7f, -65.16f, 70.1f, 0.0f, 0);
+        player->GetMovementMgr().TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 1209.7f, -65.16f, 70.1f, 0.0f, 0);
     }
     else
     {
@@ -578,14 +580,14 @@ void BattlegroundSA::TeleportToEntrancePosition(Player* player)
         {
             player->CastSpell(player, 12438, true);//Without this player falls before boat loads...
             if (_nextShipIsEast)
-                player->TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 2682.936f, -830.368f, 15.0f, 2.895f, 0);
+                player->GetMovementMgr().TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 2682.936f, -830.368f, 15.0f, 2.895f, 0);
             else
-                player->TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 2577.003f, 980.261f, 15.0f, 0.807f, 0);
+                player->GetMovementMgr().TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 2577.003f, 980.261f, 15.0f, 0.807f, 0);
 
             _nextShipIsEast = !_nextShipIsEast;
         }
         else
-            player->TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 1600.381f, -106.263f, 8.8745f, 3.78f, 0);
+            player->GetMovementMgr().TeleportTo(MAP_STRAND_OF_THE_ANCIENTS, 1600.381f, -106.263f, 8.8745f, 3.78f, 0);
     }
 }
 
@@ -615,7 +617,7 @@ void BattlegroundSA::DefendersPortalTeleport(GameObject* portal, Player* plr)
             break;
     }
 
-    plr->TeleportTo( plr->GetMapId(), SOTADefPortalDest[portal_num][0], SOTADefPortalDest[portal_num][1], SOTADefPortalDest[portal_num][2], SOTADefPortalDest[portal_num][3], TELE_TO_SPELL );
+    plr->GetMovementMgr().TeleportTo( plr->GetMapId(), SOTADefPortalDest[portal_num][0], SOTADefPortalDest[portal_num][1], SOTADefPortalDest[portal_num][2], SOTADefPortalDest[portal_num][3], TELE_TO_SPELL );
 }
 
 void BattlegroundSA::EventPlayerDamagedGO(Player* /*player*/, GameObject* go, uint32 eventType)
@@ -801,9 +803,7 @@ GraveyardStruct const* BattlegroundSA::GetClosestGraveyard(Player* player)
 {
     GraveyardStruct const* closest = nullptr;
     float mindist = 999999.0f;
-    float x, y;
-
-    player->GetPosition(x, y);
+    float const x = player->GetPositionX();
 
     for (uint8 i = BG_SA_BEACH_GY; i < BG_SA_MAX_GY; i++)
     {
@@ -820,7 +820,7 @@ GraveyardStruct const* BattlegroundSA::GetClosestGraveyard(Player* player)
             continue;
         }
 
-        float dist = std::sqrt(pow(ret->x - x, 2) * pow(ret->y - y, 2));
+        float dist = player->GetExactDist2d(ret->x, ret->y);
         if (dist < mindist)
         {
             mindist = dist;
@@ -876,10 +876,26 @@ void BattlegroundSA::UpdateObjectInteractionFlags(uint32 objectId)
 {
     if (GameObject* go = GetBGObject(objectId))
     {
-        if (CanInteractWithObject(objectId))
+        if (CanInteractWithObject(objectId) && !IsGraveyardFlagCaptured(objectId))
             go->RemoveGameObjectFlag(GO_FLAG_NOT_SELECTABLE | GO_FLAG_INTERACT_COND | GO_FLAG_IN_USE);
         else
             go->SetGameObjectFlag(GO_FLAG_NOT_SELECTABLE);
+    }
+}
+
+bool BattlegroundSA::IsGraveyardFlagCaptured(uint32 objectId) const
+{
+    // Graveyards can't be recaptured by the defenders once the attackers have taken them
+    switch (objectId)
+    {
+        case BG_SA_LEFT_FLAG:
+            return GraveyardStatus[BG_SA_LEFT_CAPTURABLE_GY] == Attackers;
+        case BG_SA_RIGHT_FLAG:
+            return GraveyardStatus[BG_SA_RIGHT_CAPTURABLE_GY] == Attackers;
+        case BG_SA_CENTRAL_FLAG:
+            return GraveyardStatus[BG_SA_CENTRAL_CAPTURABLE_GY] == Attackers;
+        default:
+            return false;
     }
 }
 
@@ -919,7 +935,24 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
     if (GraveyardStatus[i] == Attackers || Source->GetTeamId() != Attackers)
         return;
 
-    GraveyardStatus[i] = Source->GetTeamId();
+    std::vector<BG_SA_Graveyards> captured = { i };
+
+    // Since patch 3.1.0, taking the South Graveyard also takes the East and West ones
+    if (i == BG_SA_CENTRAL_CAPTURABLE_GY)
+        for (BG_SA_Graveyards side : { BG_SA_LEFT_CAPTURABLE_GY, BG_SA_RIGHT_CAPTURABLE_GY })
+            if (GraveyardStatus[side] != Attackers)
+                captured.push_back(side);
+
+    // Change every owner first, so the ghosts moved below never land on a graveyard that is about to be lost
+    for (BG_SA_Graveyards gy : captured)
+        GraveyardStatus[gy] = Source->GetTeamId();
+
+    for (BG_SA_Graveyards gy : captured)
+        ApplyGraveyardCapture(gy, Source);
+}
+
+void BattlegroundSA::ApplyGraveyardCapture(BG_SA_Graveyards i, Player* Source)
+{
     // Those who are waiting to resurrect at this node are taken to the closest own node's graveyard
     GuidVector& ghost_list = m_ReviveQueue[BgCreatures[static_cast<uint16>(BG_SA_MAXNPC) + i]];
     if (!ghost_list.empty())
@@ -935,7 +968,7 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
                 ClosestGrave = GetClosestGraveyard(player);
 
             if (ClosestGrave)
-                player->TeleportTo(GetMapId(), ClosestGrave->x, ClosestGrave->y, ClosestGrave->z, player->GetOrientation());
+                player->GetMovementMgr().TeleportTo(GetMapId(), ClosestGrave->x, ClosestGrave->y, ClosestGrave->z, player->GetOrientation());
         }
 
         // xinef: clear resurrect queue for this creature
@@ -947,7 +980,8 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
     GraveyardStruct const* sg = sGraveyard->GetGraveyard(BG_SA_GYEntries[i]);
     if (!sg)
     {
-        LOG_ERROR("bg.battleground", "BattlegroundSA::CaptureGraveyard: non-existant GY entry: {}", BG_SA_GYEntries[i]);
+        LOG_ERROR("bg.battleground", "BattlegroundSA::ApplyGraveyardCapture: non-existant GY entry: {}",
+                  BG_SA_GYEntries[i]);
         return;
     }
 
@@ -965,7 +999,7 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
                       BG_SA_ObjSpawnlocs[flag][2], BG_SA_ObjSpawnlocs[flag][3], 0, 0, 0, 0, RESPAWN_ONE_DAY);
 
             npc = BG_SA_NPC_RIGSPARK;
-            AddCreature(BG_SA_NpcEntries[npc], npc, Attackers,
+            AddCreature(BG_SA_NpcEntries[npc], npc,
                         BG_SA_NpcSpawnlocs[npc][0], BG_SA_NpcSpawnlocs[npc][1],
                         BG_SA_NpcSpawnlocs[npc][2], BG_SA_NpcSpawnlocs[npc][3]);
 
@@ -986,7 +1020,7 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
             UpdateWorldState(WORLD_STATE_BATTLEGROUND_SA_LEFT_GY_HORDE, (GraveyardStatus[i] == TEAM_ALLIANCE ? 0 : 1));
             GetBgMap()->DoForAllPlayers([&](Player* player)
                 {
-                    if (player->GetTeamId() == TEAM_ALLIANCE)
+                    if (Source->GetTeamId() == TEAM_ALLIANCE)
                         ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_A_GY_WEST);
                     else
                         ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_H_GY_WEST);
@@ -1020,7 +1054,7 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
             UpdateWorldState(WORLD_STATE_BATTLEGROUND_SA_RIGHT_GY_HORDE, (GraveyardStatus[i] == TEAM_ALLIANCE ? 0 : 1));
             GetBgMap()->DoForAllPlayers([&](Player* player)
                 {
-                    if (player->GetTeamId() == TEAM_ALLIANCE)
+                    if (Source->GetTeamId() == TEAM_ALLIANCE)
                         ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_A_GY_EAST);
                     else
                         ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_H_GY_EAST);
@@ -1037,16 +1071,19 @@ void BattlegroundSA::CaptureGraveyard(BG_SA_Graveyards i, Player* Source)
             UpdateWorldState(WORLD_STATE_BATTLEGROUND_SA_CENTER_GY_HORDE, (GraveyardStatus[i] == TEAM_ALLIANCE ? 0 : 1));
             GetBgMap()->DoForAllPlayers([&](Player* player)
                 {
-                    if (player->GetTeamId() == TEAM_ALLIANCE)
+                    if (Source->GetTeamId() == TEAM_ALLIANCE)
                         ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_A_GY_SOUTH);
                     else
-                        ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_A_GY_SOUTH);
+                        ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_H_GY_SOUTH);
                 });
             break;
         default:
             ABORT();
             break;
     }
+
+    // The new banner is spawned from its template, make sure the defenders can't interact with it
+    UpdateObjectInteractionFlags(flag);
 }
 
 void BattlegroundSA::EventPlayerUsedGO(Player* Source, GameObject* object)
@@ -1055,16 +1092,10 @@ void BattlegroundSA::EventPlayerUsedGO(Player* Source, GameObject* object)
     {
         if (Source->GetTeamId() == Attackers)
         {
-            GetBgMap()->DoForAllPlayers([&](Player* player)
-                {
-                    if (player->GetTeamId() == Attackers)
-                    {
-                        if (player->GetTeamId() == TEAM_ALLIANCE)
-                            ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_ALLIANCE_CAPTURED_RELIC);
-                        else
-                            ChatHandler(player->GetSession()).PSendSysMessage(LANG_BG_SA_HORDE_CAPTURED_RELIC);
-                    }
-                });
+            if (Attackers == TEAM_ALLIANCE)
+                SendBroadcastText(BG_SA_TEXT_ALLIANCE_CAPTURED_TITAN_PORTAL, CHAT_MSG_BG_SYSTEM_ALLIANCE);
+            else
+                SendBroadcastText(BG_SA_TEXT_HORDE_CAPTURED_TITAN_PORTAL, CHAT_MSG_BG_SYSTEM_HORDE);
 
             if (Status == BG_SA_ROUND_ONE)
             {

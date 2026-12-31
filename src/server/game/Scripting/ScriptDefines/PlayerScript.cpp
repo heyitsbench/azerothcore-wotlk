@@ -19,6 +19,7 @@
 #include "ScriptMgr.h"
 #include "ScriptMgrMacros.h"
 #include "World.h"
+#include "WorldConfig.h"
 
 #include <algorithm>
 
@@ -552,6 +553,11 @@ bool ScriptMgr::OnPlayerCanSendErrorAlreadyLooted(Player* player)
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_SEND_ERROR_ALREADY_LOOTED, !script->OnPlayerCanSendErrorAlreadyLooted(player));
 }
 
+bool ScriptMgr::OnPlayerCanRollNeed(Player const* player, ItemTemplate const* proto, LootItem const& item, WorldObject const* source)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_ROLL_NEED, !script->OnPlayerCanRollNeed(player, proto, item, source));
+}
+
 void ScriptMgr::OnPlayerAfterCreatureLoot(Player* player)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_CREATURE_LOOT, script->OnPlayerAfterCreatureLoot(player));
@@ -1007,6 +1013,12 @@ void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 traine
 void ScriptMgr::OnPlayerAfterTrainSpell(Player* player, Creature* trainer, uint32 spellId)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_TRAIN_SPELL, script->OnPlayerAfterTrainSpell(player, trainer, spellId));
+}
+
+void ScriptMgr::OnPlayerGetQuestMinLevel(Player const* player, Quest const* quest, uint32& minLevel)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_QUEST_MIN_LEVEL,
+        script->OnPlayerGetQuestMinLevel(player, quest, minLevel));
 }
 
 PlayerScript::PlayerScript(char const* name, std::vector<uint16> enabledHooks)

@@ -24,6 +24,7 @@
 #include "StringConvert.h"
 #include "Tokenize.h"
 #include "World.h"
+#include "WorldConfig.h"
 #include <array>
 #include <map>
 #include <mutex>
@@ -71,7 +72,8 @@ bool ItemRecovery::Save(Item const* item, uint32 count, RecoveryItemSource sourc
     ItemTemplate const* proto = item->GetTemplate();
     if (!sWorld->getBoolConfig(CONFIG_ITEMDELETE_METHOD)
         || proto->Quality < sWorld->getIntConfig(CONFIG_ITEMDELETE_QUALITY)
-        || proto->ItemLevel < sWorld->getIntConfig(CONFIG_ITEMDELETE_ITEM_LEVEL))
+        || proto->ItemLevel < sWorld->getIntConfig(CONFIG_ITEMDELETE_ITEM_LEVEL)
+        || proto->IsTemporary())
         return false;
 
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
@@ -137,7 +139,9 @@ std::optional<RecoveryItem> ItemRecovery::Load(uint32 recoveryId)
 
 bool ItemRecovery::Restore(RecoveryItem const& recovery, Player* owner)
 {
-    if (!sObjectMgr->GetItemTemplate(recovery.ItemEntry))
+    // Save skips temporary items, but older rows may still hold them
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(recovery.ItemEntry);
+    if (!proto || proto->IsTemporary())
         return false;
 
     {

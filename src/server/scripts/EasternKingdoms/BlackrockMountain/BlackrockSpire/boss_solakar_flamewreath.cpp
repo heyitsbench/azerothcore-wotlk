@@ -16,6 +16,7 @@
  */
 
 #include "CreatureScript.h"
+#include "GameObject.h"
 #include "ScriptedCreature.h"
 #include "blackrock_spire.h"
 
@@ -151,7 +152,8 @@ struct boss_solakar_flamewreath : public BossAI
     void InitializeAI() override
     {
         BossAI::InitializeAI();
-        Talk(SAY_SUMMON);
+        // Wait until Map::AddToMap has populated the creature's visible-player set.
+        Talk(SAY_SUMMON, 1s);
         DoZoneInCombat(nullptr, 100.0f);
     }
 

@@ -18,6 +18,7 @@
 #include "AreaDefines.h"
 #include "CombatAI.h"
 #include "CreatureScript.h"
+#include "GameObject.h"
 #include "MoveSplineInit.h"
 #include "PassiveAI.h"
 #include "Player.h"
@@ -640,7 +641,7 @@ public:
 
         void UpdateAI(uint32 diff) override
         {
-            if (!me->IsInCombat())
+            if (!UpdateVictim())
                 return;
 
             checkTimer += diff;
@@ -658,7 +659,7 @@ public:
                 }
             }
 
-            ScriptedAI::UpdateAI(diff);
+            DoMeleeAttackIfReady();
         }
     };
 

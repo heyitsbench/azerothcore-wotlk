@@ -21,12 +21,12 @@
 #include "Common.h"
 #include "Creature.h"
 #include "DBCStores.h"
+#include "Log.h"
 #include "ObjectAccessor.h"
-#include "ObjectMgr.h"
 #include "Optional.h"
 #include "SpellMgr.h"
-#include <limits>
 #include "WaypointMgr.h"
+#include <limits>
 
 typedef uint32 SAIBool;
 
@@ -182,7 +182,9 @@ enum SMART_EVENT
 
     SMART_EVENT_SUMMONED_UNIT_DIES       = 82,      // CreatureId(0 all), CooldownMin, CooldownMax
 
-    SMART_EVENT_TC_END                   = 83,
+    SMART_EVENT_SEND_EVENT_TRIGGER       = 87,      // Delay (ms)
+
+    SMART_EVENT_TC_END                   = 88,
 
     /* AC Custom Events */
     SMART_EVENT_AC_START                 = 100,
@@ -511,6 +513,11 @@ struct SmartEvent
 
         struct
         {
+            uint32 delay;
+        } sendEvent;
+
+        struct
+        {
             uint32 param1;
             uint32 param2;
             uint32 param3;
@@ -727,8 +734,9 @@ enum SMART_ACTION
     SMART_ACTION_SET_GOSSIP_MENU                    = 240,    // gossipMenuId
     SMART_ACTION_SUMMON_GAMEOBJECT_GROUP            = 241,    // group
     SMART_ACTION_INC_DATA                           = 242,    // field, increment (uses aiDataSet, wipe-safe across evade)
+    SMART_ACTION_SET_INTERACTION_PAUSE              = 244,    // 0/1 (1 = a player's interaction also pauses the SmartAI script, 0 = only the movement, default)
 
-    SMART_ACTION_AC_END                             = 243,    // placeholder
+    SMART_ACTION_AC_END                             = 245,    // placeholder
 };
 
 enum class SmartActionSummonCreatureFlags
@@ -1527,6 +1535,11 @@ struct SmartAction
 
         struct
         {
+            SAIBool enable;
+        } interactionPause;
+
+        struct
+        {
             uint32 groupId;
             uint32 ignoreRespawn;
             uint32 force;
@@ -1804,7 +1817,7 @@ enum SmartScriptType
     SMART_SCRIPT_TYPE_CREATURE = 0, //done
     SMART_SCRIPT_TYPE_GAMEOBJECT = 1, //done
     SMART_SCRIPT_TYPE_AREATRIGGER = 2, //done
-    SMART_SCRIPT_TYPE_EVENT = 3, //
+    SMART_SCRIPT_TYPE_EVENT = 3, //done
     SMART_SCRIPT_TYPE_GOSSIP = 4, //
     SMART_SCRIPT_TYPE_QUEST = 5, //
     SMART_SCRIPT_TYPE_SPELL = 6, //
@@ -1931,7 +1944,7 @@ const uint32 SmartAIEventMask[SMART_EVENT_AC_END][2] =
     { 0, 0 }, // 84
     { 0, 0 }, // 85
     { 0, 0 }, // 86
-    { 0, 0 }, // 87
+    {SMART_EVENT_SEND_EVENT_TRIGGER,        SMART_SCRIPT_TYPE_MASK_EVENT },
     { 0, 0 }, // 88
     { 0, 0 }, // 89
     { 0, 0 }, // 90
@@ -2120,18 +2133,26 @@ public:
     void LoadSmartAIFromDB();
     void CheckIfSmartAIInDatabaseExists();
 
-    SmartAIEventList GetScript(int32 entry, SmartScriptType type)
+    SmartAIEventList const& GetScript(int32 entry, SmartScriptType type) const
     {
-        SmartAIEventList temp;
-        if (mEventMap[uint32(type)].find(entry) != mEventMap[uint32(type)].end())
-            return mEventMap[uint32(type)][entry];
-        else
-        {
-            if (entry > 0) //first search is for guid (negative), do not drop error if not found
-                LOG_DEBUG("sql.sql", "SmartAIMgr::GetScript: Could not load Script for Entry {} ScriptType {}.", entry, uint32(type));
-            return temp;
-        }
+        static SmartAIEventList const empty;
+        if (uint32(type) >= SMART_SCRIPT_TYPE_MAX)
+            return empty;
+
+        auto const itr = mEventMap[uint32(type)].find(entry);
+        if (itr != mEventMap[uint32(type)].end())
+            return itr->second;
+
+        if (entry > 0) //first search is for guid (negative), do not drop error if not found
+            LOG_DEBUG("sql.sql", "SmartAIMgr::GetScript: Could not load Script for Entry {} ScriptType {}.",
+                      entry, uint32(type));
+
+        return empty;
     }
+
+    // For unit testing - allows populating scripts without database
+    void AddScriptForTest(SmartScriptHolder const& holder) { mEventMap[holder.GetScriptType()][holder.entryOrGuid].push_back(holder); }
+    void RemoveScriptForTest(int32 entry, SmartScriptType type) { mEventMap[uint32(type)].erase(entry); }
 
 private:
     //event stores
@@ -2182,35 +2203,11 @@ private:
         return true;
     }
 
-    bool IsCreatureValid(SmartScriptHolder const& e, uint32 entry)
-    {
-        if (!sObjectMgr->GetCreatureTemplate(entry))
-        {
-            LOG_ERROR("sql.sql", "SmartAIMgr: Entry {} SourceType {} Event {} Action {} uses non-existent Creature entry {}, skipped.", e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), entry);
-            return false;
-        }
-        return true;
-    }
+    bool IsCreatureValid(SmartScriptHolder const& e, uint32 entry);
 
-    bool IsQuestValid(SmartScriptHolder const& e, uint32 entry)
-    {
-        if (!sObjectMgr->GetQuestTemplate(entry))
-        {
-            LOG_ERROR("sql.sql", "SmartAIMgr: Entry {} SourceType {} Event {} Action {} uses non-existent Quest entry {}, skipped.", e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), entry);
-            return false;
-        }
-        return true;
-    }
+    bool IsQuestValid(SmartScriptHolder const& e, uint32 entry);
 
-    bool IsGameObjectValid(SmartScriptHolder const& e, uint32 entry)
-    {
-        if (!sObjectMgr->GetGameObjectTemplate(entry))
-        {
-            LOG_ERROR("sql.sql", "SmartAIMgr: Entry {} SourceType {} Event {} Action {} uses non-existent GameObject entry {}, skipped.", e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), entry);
-            return false;
-        }
-        return true;
-    }
+    bool IsGameObjectValid(SmartScriptHolder const& e, uint32 entry);
 
     bool IsSpellValid(SmartScriptHolder const& e, uint32 entry)
     {
@@ -2252,15 +2249,7 @@ private:
         return true;
     }
 
-    bool IsAreaTriggerValid(SmartScriptHolder const& e, uint32 entry)
-    {
-        if (!sObjectMgr->GetAreaTrigger(entry))
-        {
-            LOG_ERROR("sql.sql", "SmartAIMgr: Entry {} SourceType {} Event {} Action {} uses non-existent AreaTrigger entry {}, skipped.", e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), entry);
-            return false;
-        }
-        return true;
-    }
+    bool IsAreaTriggerValid(SmartScriptHolder const& e, uint32 entry);
 
     bool IsSoundValid(SmartScriptHolder const& e, uint32 entry)
     {
